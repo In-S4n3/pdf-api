@@ -1182,6 +1182,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "fastapi", extra = ["standard"] },
     { name = "img2pdf" },
+    { name = "lxml" },
     { name = "ocrmypdf" },
     { name = "opencv-python-headless" },
     { name = "openpyxl" },
@@ -1201,6 +1202,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.168.4" },
     { name = "img2pdf", specifier = ">=0.6.0" },
+    { name = "lxml", specifier = ">=6.2.1" },
     { name = "ocrmypdf", specifier = ">=17.15.1" },
     { name = "opencv-python-headless", specifier = "==5.1.0.95" },
     { name = "openpyxl", specifier = ">=3.1,<4" },
