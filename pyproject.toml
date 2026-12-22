@@ -4,16 +4,18 @@ version = "0.1.0"
 description = "PDF processing API for TudoPDF"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     "fastapi[standard]>=0.168.4",
     "img2pdf>=0.6.0",
-    "pymupdf>=1.27.0,<1.28",
+    # Not 1.28: its redaction leaves in the file the text shown by ' and " (PyMuPDF #5152,
+    # tests/test_redact_scrub.py). Not 2.x: find_tables and hyphenated matches changed.
+    "pymupdf>=1.27.2.3,<1.28",
     "pikepdf>=10.18.5",
     "ocrmypdf>=17.15.1",
     "regex>=2026.12.19",
     "pdf2docx==0.5.13",
-    "opencv-python-headless==4.11.0.86",
+    "opencv-python-headless==5.1.0.95",
     "openpyxl>=3.1,<4",
 ]
 
@@ -24,7 +26,7 @@ dev = [
 ]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 100
 
 [tool.ruff.lint]

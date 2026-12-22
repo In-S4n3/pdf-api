@@ -1,5 +1,5 @@
 # Source: https://docs.astral.sh/uv/guides/integration/docker/
-FROM python:3.12-slim-bookworm
+FROM python:3.14-slim-trixie
 
 # Install uv from official image (pinned; the digest is the multi-arch index)
 COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /uvx /bin/
@@ -29,16 +29,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-crosextra-carlito \
     fonts-crosextra-caladea \
     fonts-droid-fallback \
-    libglib2.0-0 \
+    libglib2.0-0t64 \
     libxcb1 \
     tini \
     && rm -rf /var/lib/apt/lists/*
 
-# Fail the build if the installed Ghostscript is older than the bookworm-security floor that
-# fixes CVE-2024-29510 (deb12u4) and the pdfwrite CVE-2025-59798 (deb12u8). Do NOT gate on
-# `gs --version` — bookworm ships upstream 10.00.0 and backports fixes without bumping it.
-RUN dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ghostscript)" ge 10.0.0~dfsg-11+deb12u8 \
-    || (echo "Ghostscript below the CVE-patched bookworm-security floor" && exit 1)
+# Fail the build if the installed Ghostscript is older than the trixie-security floor that
+# fixes the SAFER bypasses CVE-2026-125396 (deb13u2) and CVE-2026-101258 (deb13u3). Do NOT
+# gate on `gs --version` — Debian backports fixes without bumping it.
+RUN dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ghostscript)" ge 10.05.1~dfsg-1+deb13u3 \
+    || (echo "Ghostscript below the CVE-patched trixie-security floor" && exit 1)
 
 # Set working directory
 WORKDIR /app
@@ -74,7 +74,7 @@ RUN if [ "$INSTALL_DEV" = "true" ]; then \
 ENV PATH="/app/.venv/bin:$PATH"
 
 # The python image ships no .pyc and the app user cannot write them: precompile once here
-RUN python -m compileall -q /usr/local/lib/python3.12 /app/app
+RUN python -m compileall -q /usr/local/lib/python3.14 /app/app
 
 # Run unprivileged; code stays root-owned. RUFF_NO_CACHE: CI's lint step cannot write /app/.ruff_cache
 RUN useradd --create-home --no-log-init --uid 10001 app
