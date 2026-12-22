@@ -1,5 +1,8 @@
 # Source: https://docs.astral.sh/uv/guides/integration/docker/
-FROM python:3.14-slim-trixie
+# Pinned by digest (the multi-arch index): a rebuild gets the base the tests ran on. Security
+# fixes no longer arrive on their own: renew it with
+# docker buildx imagetools inspect python:3.14-slim-trixie
+FROM python:3.14-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76
 
 # Install uv from official image (pinned; the digest is the multi-arch index)
 COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /uvx /bin/
@@ -55,9 +58,9 @@ COPY pyproject.toml uv.lock ./
 
 # Install Python dependencies
 RUN if [ "$INSTALL_DEV" = "true" ]; then \
-        uv sync --frozen --no-install-project; \
+        uv sync --locked --no-install-project; \
     else \
-        uv sync --frozen --no-install-project --no-dev; \
+        uv sync --locked --no-install-project --no-dev; \
     fi
 
 # Copy application code
@@ -65,9 +68,9 @@ COPY . /app
 
 # Final sync (installs the project itself)
 RUN if [ "$INSTALL_DEV" = "true" ]; then \
-        uv sync --frozen; \
+        uv sync --locked; \
     else \
-        uv sync --frozen --no-dev; \
+        uv sync --locked --no-dev; \
     fi
 
 # Add venv to PATH
