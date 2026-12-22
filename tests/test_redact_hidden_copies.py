@@ -518,6 +518,19 @@ def test_a_page_with_many_syntax_errors_is_read_to_its_end(content):
     assert "Unrelated line" in _drawn_text(output)
 
 
+def test_a_page_does_not_leave_its_warnings_to_the_next(monkeypatch):
+    left, save = [], pikepdf.Pdf.save
+
+    def spy(pdf, *args, **kwargs):
+        left.append(len(pdf.get_warnings()))
+        return save(pdf, *args, **kwargs)
+
+    source = _pdf(BAD_TOKENS + DESCRIBED, pages=3)
+    monkeypatch.setattr(pikepdf.Pdf, "save", spy)
+    _redacted(source)
+    assert left[-1] == 0
+
+
 def test_an_inline_image_after_many_syntax_errors_is_seen():
     pdf = _pdf(b"/Fx Do\n")
     form = pdf.make_stream(BAD_TOKENS + b"BI /W 4 /H 1 /BPC 8 /CS /G ID \x00\x80\xc0\xff EI\n")

@@ -3300,6 +3300,7 @@ def _without_hidden_copies(doc, compiled_pattern, deadline: float):
                 instructions = list(pikepdf.parse_content_stream(target))
             except Exception as exc:  # MuPDF draws past a bad token; pikepdf stops
                 raise _content_unreadable() from exc
+            pdf.get_warnings()  # empties the list, or it grows from page to page
             changed = False
             for index, instruction in enumerate(instructions):
                 operands = instruction.operands
