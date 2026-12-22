@@ -687,6 +687,50 @@ def test_protect_and_unlock_refuse_a_page_tree_40000_levels_deep(client, endpoin
     assert _error(response)["code"] == "damaged_pdf"
 
 
+_QPDF_TOOLS = {
+    "protect": {"userPassword": "x"},
+    "pdf-unlock": {},
+    "redact": {"strategy": "email"},
+    "redact/preview": {"strategy": "email"},
+    "fill-form": {"fields": {"Nome": "Ana"}},
+}
+
+
+@pytest.mark.parametrize("endpoint", _QPDF_TOOLS)
+def test_a_page_tree_deeper_than_qpdf_reads_is_damaged_in_every_tool(client, endpoint):
+    """qpdf 12.4 refuses more than 100 /Pages nodes in a row: Redact answered 500, Protect
+    invalid_pdf and Unlock unsupported_encryption."""
+
+    def status(depth: int) -> tuple:
+        pdf = _deep_chain(depth)
+        if endpoint == "pdf-unlock":
+            with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+                pdf = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="o")
+        response = _post(client, endpoint, pdf, _QPDF_TOOLS[endpoint])
+        code = None if response.status_code == 200 else _error(response)["code"]
+        return response.status_code, code
+
+    # The chain has no form to fill: past the page tree, that is Fill's own answer.
+    fits = (400, "missing_form_fields") if endpoint == "fill-form" else (200, None)
+    assert status(100) == fits
+    assert status(101) == (422, "damaged_pdf")
+
+
+@pytest.mark.skipif(not can_ocr("eng"), reason="requires the OCR toolchain (Docker)")
+def test_ocr_calls_a_page_tree_deeper_than_qpdf_reads_damaged(client):
+    response = _post(client, "ocr", _deep_chain(101), {"language": "english"})
+    assert (response.status_code, _error(response)["code"]) == (422, "damaged_pdf")
+
+
+@pytest.mark.skipif(not pdfa_resources_present(), reason=_NO_GS)
+def test_repair_flattens_a_page_tree_deeper_than_qpdf_reads(client):
+    """What damaged_pdf tells the user to do must lead somewhere."""
+    repaired = _post(client, "pdf-repair", _deep_chain(101))
+    assert repaired.status_code == 200
+    assert _texts(repaired.content) == _texts(_deep_chain(101))
+    assert _post(client, "protect", repaired.content, {"userPassword": "x"}).status_code == 200
+
+
 # --- Convert ---------------------------------------------------------------
 
 

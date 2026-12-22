@@ -46,9 +46,10 @@ logger = logging.getLogger(__name__)
 pymupdf.TOOLS.set_icc(True)
 
 MAX_PAGES = 200  # coarse guard; each tool also has a time budget below
-# Real files nest the page tree a handful of levels. qpdf walks it recursively
-# inside this process and overflowed its stack between 10 000 and 20 000 (SIGSEGV).
-MAX_PAGE_TREE_DEPTH = 1_000
+# /Pages nodes from the root down to a page; real files nest a handful. qpdf refuses more
+# than 100 since 12.4 (a constant in QPDF_pages.cc, not one of set_qpdf_limits' settings),
+# as an error the tools took for a bad file or a cipher.
+MAX_PAGE_TREE_DEPTH = 100
 # Page-tree objects _open_pdf walks itself, at ~20 µs each; a bigger tree (a
 # 20 MB /Kids holds millions) is counted by qpdf in a child process.
 MAX_PAGE_TREE_WALK = 5_000
@@ -1453,7 +1454,7 @@ def _qpdf_page_count(content: bytes) -> int | None:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         path = Path(tmp) / "in.pdf"
         path.write_bytes(content)
-        count = "import sys, pikepdf; print(len(pikepdf.open(sys.argv[1]).pages))"
+        count = "import sys, app.services, pikepdf; print(len(pikepdf.open(sys.argv[1]).pages))"
         try:
             result = _spawn(
                 [sys.executable, "-c", count, str(path)],
@@ -2010,6 +2011,8 @@ def _ocr_split_size(pages: list[int], costs: list[float], budget: float) -> int:
 
 def ocr_pdf(content: bytes, language: str) -> bytes:
     """Run OCRmyPDF with the requested language on the pages that need it."""
+    import pikepdf
+
     lang_code = LANGUAGE_MAP.get(language)
     if lang_code is None:
         raise ApiError(
@@ -2124,6 +2127,8 @@ def ocr_pdf(content: bytes, language: str) -> bytes:
             [
                 "ocrmypdf",
                 mode,
+                "--plugin",
+                str(Path(__file__).with_name("_qpdf_limits.py")),
                 *OCR_FLAGS,
                 *OCR_DOWNSAMPLE_FLAGS,
                 *OCR_TESSERACT_TIMEOUT_FLAGS,
@@ -2144,6 +2149,8 @@ def ocr_pdf(content: bytes, language: str) -> bytes:
                 _trim_process_output(result.stderr),
             )
             if result.returncode == 2:  # input error the checks above did not predict
+                with suppress(pikepdf.PdfError):
+                    _pikepdf_open(content).close()  # too deep a page tree: damaged_pdf
                 raise ApiError(400, "invalid_pdf", INVALID_PDF_MESSAGE)
             raise ApiError(
                 status_code=500,
@@ -2385,7 +2392,7 @@ def _pikepdf_open(content: bytes, **kwargs):
     with pikepdf.open(io.BytesIO(content), inherit_page_attributes=False, **kwargs) as pdf:
         # One level at a time, each node once, so a cycle ends.
         level, seen = [pdf.Root.get("/Pages")], set()
-        for _ in range(MAX_PAGE_TREE_DEPTH):
+        for _ in range(MAX_PAGE_TREE_DEPTH + 1):  # + 1: the pages themselves
             kids = []
             for node in level:
                 if not isinstance(node, pikepdf.Dictionary) or node.objgen in seen:

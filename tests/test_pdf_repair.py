@@ -4,6 +4,7 @@ import time
 import zlib
 from pathlib import Path
 
+import pikepdf
 import pytest
 
 import app.services.pdf_tools as pdf_tools  # for monkeypatching repair timeouts
@@ -55,6 +56,23 @@ def test_truncated_escalates_to_ghostscript():
     assert headers["X-Repair-Method"] == "ghostscript"
     assert headers["X-Repair-Pages"] == "3/3"   # was "3" — M4: k/baseline when baseline known
     assert out[:5] == b"%PDF-"
+
+
+def test_a_stray_form_field_does_not_send_the_file_to_ghostscript():
+    """pikepdf 10.18's check_pdf_syntax also reports a field missing from /AcroForm
+    /Fields: an intact file was reinterpreted, and its form was gone."""
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page().obj
+    page.Annots = pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, FT=pikepdf.Name.Tx,
+        T=pikepdf.String("Nome"), Rect=pikepdf.Array([10, 10, 90, 30])))])
+    pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([]))
+    buf = io.BytesIO()
+    pdf.save(buf)
+    out, headers = repair_pdf(buf.getvalue())
+    assert headers["X-Repair-Status"] == "already-healthy"
+    with pikepdf.open(io.BytesIO(out)) as repaired:
+        assert str(repaired.pages[0].obj.Annots[0].T) == "Nome"
 
 
 def test_decompression_bomb_is_contained(monkeypatch):

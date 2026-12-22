@@ -167,6 +167,23 @@ def test_textless_scanned_form_uses_ocr_and_keeps_fields():
         assert doc.is_form_pdf
 
 
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+def test_ocr_keeps_a_scan_drawn_after_many_syntax_errors():
+    """OCRmyPDF rewrites the page with pikepdf's parser, which stopped at 15 errors: the
+    scan left the page behind a success status."""
+    with pymupdf.open(stream=_scan(["Annual accounts approved"], pages=2), filetype="pdf") as doc:
+        for page in doc:
+            xref = page.get_contents()[0]
+            doc.update_stream(xref, b") " * 40 + b"\n" + doc.xref_stream(xref))
+        source = doc.tobytes()
+    output = pdf_tools.ocr_pdf(source, "english")
+    with pymupdf.open(stream=output, filetype="pdf") as doc:
+        assert doc.page_count == 2
+        for page in doc:
+            assert "accounts" in page.get_text()
+            assert min(page.get_pixmap(dpi=50, colorspace=pymupdf.csGRAY).samples) < 128
+
+
 def _scan_with_second_page(kind: str) -> bytes:
     doc = pymupdf.open(stream=_scan(["Annual accounts approved"]), filetype="pdf")
     page = doc.new_page(width=595, height=842)

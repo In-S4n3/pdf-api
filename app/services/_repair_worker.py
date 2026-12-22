@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 
 import pikepdf
@@ -28,16 +29,29 @@ _PW_MESSAGE = (
 )
 
 
+class _DiscardingParser(pikepdf.StreamParser):
+    def handle_object(self, *_args):
+        pass
+
+    def handle_eof(self):
+        pass
+
+
 def _has_syntax_issues(content: bytes) -> bool:
-    """True if the INPUT already has detectable syntax problems (drives already-healthy)."""
+    """True if the file's structure, streams or page content have syntax problems.
+
+    Not check_pdf_syntax: since pikepdf 10.18 it also reports bookmarks, forms,
+    attachments and page labels, which save() keeps as they are. Taken for damage, one
+    stray field sent an intact file to Ghostscript, and it came back without its form.
+    """
     try:
-        pdf = pikepdf.open(io.BytesIO(content))
+        with pikepdf.open(io.BytesIO(content)) as pdf:
+            pdf.save(os.devnull, stream_decode_level=pikepdf.StreamDecodeLevel.all)
+            for page in pdf.pages:
+                page.parse_contents(_DiscardingParser())
+            return bool(pdf.get_warnings())
     except pikepdf.PdfError:
         return True
-    try:
-        return len(pdf.check_pdf_syntax()) > 0
-    finally:
-        pdf.close()
 
 
 # qpdf warnings that mean content was lost, not just the xref rebuilt: an
@@ -113,12 +127,12 @@ def _classify(content: bytes) -> tuple[dict, bytes | None]:
     input_dirty = _has_syntax_issues(content)
     reopened = pikepdf.open(io.BytesIO(out_bytes))
     try:
-        output_dirty = len(reopened.check_pdf_syntax()) > 0
         n = len(reopened.pages)
     finally:
         reopened.close()
 
-    if output_dirty or n == 0:  # residual damage save() couldn't fix -> deeper repair
+    # residual damage save() couldn't fix -> deeper repair
+    if n == 0 or _has_syntax_issues(out_bytes):
         return {"outcome": "escalate", "baseline": m}, None
 
     if n < m:
