@@ -2452,6 +2452,9 @@ def protect_pdf(content: bytes, password: str) -> bytes:
             code="invalid_password",
             message="A palavra-passe é obrigatória.",
         )
+    if "\0" in password:  # pikepdf refuses it; before 10.18 qpdf cut the password there
+        raise ApiError(400, "invalid_password", "A palavra-passe tem um carácter inválido.")
+
     if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
         raise ApiError(
             status_code=400,
@@ -2534,7 +2537,8 @@ def _open_for_unlock(content: bytes, password: str):
             message="Este PDF precisa de uma palavra-passe para abrir.",
         )
     try:
-        return _pikepdf_open(content, password=password)
+        # A NUL is in no password, and pikepdf raises a bare ValueError for one.
+        return _pikepdf_open(content, password=password.replace("\0", "\ufffd"))
     except pikepdf.PasswordError as exc:
         raise ApiError(
             status_code=400,

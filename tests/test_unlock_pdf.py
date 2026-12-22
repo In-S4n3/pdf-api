@@ -9,6 +9,7 @@ ACCEPTS an encrypted input. The two real-world cases it must cover:
 
 import io
 import json
+from pathlib import Path
 
 import pikepdf
 import pymupdf
@@ -207,3 +208,10 @@ def test_route_not_encrypted_structured_422(client):
     )
     assert resp.status_code == 422
     assert resp.json()["error"]["code"] == "not_encrypted"
+
+
+def test_a_nul_in_the_password_is_a_wrong_password():
+    encrypted = (Path(__file__).parent / "fixtures" / "encrypted.pdf").read_bytes()
+    with pytest.raises(ApiError) as caught:
+        unlock_pdf(encrypted, "a\0b")
+    assert caught.value.code == "wrong_password"
