@@ -2537,9 +2537,10 @@ def _open_for_unlock(content: bytes, password: str):
             code="password_required",
             message="Este PDF precisa de uma palavra-passe para abrir.",
         )
+    if "\0" in password:  # in no password, and pikepdf raises a bare ValueError for one
+        raise ApiError(status_code=400, code="wrong_password", message="Palavra-passe incorreta.")
     try:
-        # A NUL is in no password, and pikepdf raises a bare ValueError for one.
-        return _pikepdf_open(content, password=password.replace("\0", "\ufffd"))
+        return _pikepdf_open(content, password=password)
     except pikepdf.PasswordError as exc:
         raise ApiError(
             status_code=400,
