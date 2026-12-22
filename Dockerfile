@@ -2,7 +2,7 @@
 FROM python:3.12-slim-bookworm
 
 # Install uv from official image (pinned; the digest is the multi-arch index)
-COPY --from=ghcr.io/astral-sh/uv:0.12.18@sha256:3adc3706091ce7c2fe595e669628caedd6d951551b92b258b7e7dbe06d9440bc /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /uvx /bin/
 
 ARG INSTALL_DEV=false
 
