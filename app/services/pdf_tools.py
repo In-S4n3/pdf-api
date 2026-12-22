@@ -2129,6 +2129,8 @@ def ocr_pdf(content: bytes, language: str) -> bytes:
                 mode,
                 "--plugin",
                 str(Path(__file__).with_name("_qpdf_limits.py")),
+                "--plugin",
+                str(Path(__file__).with_name("_ocr_image.py")),
                 *OCR_FLAGS,
                 *OCR_DOWNSAMPLE_FLAGS,
                 *OCR_TESSERACT_TIMEOUT_FLAGS,

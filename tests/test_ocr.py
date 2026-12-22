@@ -259,3 +259,30 @@ def test_ocr_refuses_page_with_no_recognised_text(client, monkeypatch):
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "ocr_no_text"
     assert "não encontrou texto para reconhecer" in response.json()["error"]["message"]
+
+
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+@pytest.mark.parametrize(("mode", "scaled"), [("L", True), ("RGB", True), ("1", False)])
+def test_ocr_reads_the_page_scaled_not_cut(tmp_path, monkeypatch, mode, scaled):
+    """OCRmyPDF cuts the pixel PDFium adds when it rounds a page up (A4 at 150 dpi: 1241
+    columns cut to 1240), and Tesseract misread accents it reads on the scaled page. Compares
+    the image it is given with the render; a 1-bit scan has no pixel to spare."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    picture = Image.new(mode, (1240, 1755), "white")
+    for y in (150, 900, 1600):
+        ImageDraw.Draw(picture).text((150, y), "Annual accounts", fill="black", font_size=60)
+    buf = io.BytesIO()
+    picture.save(buf, "PNG")
+    page.insert_image(page.rect, stream=buf.getvalue())
+    run = pdf_tools._run_command
+
+    def keep_work_folder(command, *, timeout, tmpdir):
+        return run([command[0], "-k", *command[1:]], timeout=timeout, tmpdir=str(tmp_path))
+
+    monkeypatch.setattr(pdf_tools, "_run_command", keep_work_folder)
+    pdf_tools.ocr_pdf(doc.tobytes(), "english")
+    (render,), (seen,) = (list(tmp_path.glob(f"**/000001_{n}.png")) for n in ("rasterize", "ocr"))
+    with Image.open(render) as a, Image.open(seen) as b:
+        assert a.size == b.size
+        assert (a.tobytes() != b.convert(a.mode).tobytes()) is scaled

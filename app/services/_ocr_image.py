@@ -1,0 +1,35 @@
+"""OCRmyPDF plugin (ocr_pdf): the image Tesseract reads is scaled to the page, not cut to it."""
+
+import math
+
+from ocrmypdf import hookimpl
+from ocrmypdf._pipeline import calculate_raster_dpi
+from PIL import Image, ImageOps
+
+
+@hookimpl(wrapper=True)
+def filter_ocr_image(page, image):
+    """PDFium renders a page at its size in pixels rounded up, OCRmyPDF wants it rounded to
+    nearest. Up to 17.4 it scaled the render down to that; since 17.11 it cuts the extra
+    pixel off, and Tesseract misreads more Portuguese accents on grey and colour scans.
+    This puts the pixel back, white, and scales. 1-bit pages stay as they are: OCRmyPDF
+    renders those on the scan's own pixels. A wrapper, so that Tesseract's own hook still
+    shrinks large images; those are resampled already."""
+    result = yield
+    if (result is not None and result is not image) or image.mode == "1":
+        return result
+    # The very numbers of builtin_plugins/pypdfium.py: whether there is an extra pixel often
+    # hangs on the last decimals, which the dpi stored in the PNG no longer has.
+    scale = calculate_raster_dpi(page).canvas.round(6).to_scalar() / 72
+    info = page.pageinfo
+    size = [float(inches) * 72 * scale for inches in (info.width_inches, info.height_inches)]
+    for exact in (size, size[::-1]):  # --rotate-pages may have turned the page
+        if tuple(round(side) for side in exact) == image.size:
+            extra = [math.ceil(side) - round(side) for side in exact]
+            if any(extra):
+                full = ImageOps.expand(image, (0, 0, *extra), fill="white")
+                scaled = full.resize(image.size, Image.Resampling.LANCZOS)
+                scaled.info["dpi"] = image.info["dpi"]
+                return scaled
+            break
+    return result
