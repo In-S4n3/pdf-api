@@ -46,7 +46,12 @@ def _has_syntax_issues(content: bytes) -> bool:
     """
     try:
         with pikepdf.open(io.BytesIO(content)) as pdf:
-            pdf.save(os.devnull, stream_decode_level=pikepdf.StreamDecodeLevel.all)
+            # uncompressed: qpdf copies a Flate stream as it is, unread, when it may compress
+            pdf.save(
+                os.devnull,
+                stream_decode_level=pikepdf.StreamDecodeLevel.all,
+                compress_streams=False,
+            )
             for page in pdf.pages:
                 page.parse_contents(_DiscardingParser())
             return bool(pdf.get_warnings())

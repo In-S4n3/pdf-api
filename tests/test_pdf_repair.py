@@ -75,6 +75,23 @@ def test_a_stray_form_field_does_not_send_the_file_to_ghostscript():
         assert str(repaired.pages[0].obj.Annots[0].T) == "Nome"
 
 
+def test_an_unreadable_compressed_image_is_not_already_healthy():
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page().obj
+    image = pdf.make_stream(b"")
+    image.write(b"\x78\x9c not deflate data", filter=pikepdf.Name.FlateDecode)
+    image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    image.Width = image.Height = image.BitsPerComponent = 8
+    image.ColorSpace = pikepdf.Name.DeviceGray
+    page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.Contents = pdf.make_stream(b"q 90 0 0 90 0 0 cm /Im Do Q")
+    buf = io.BytesIO()
+    pdf.save(buf)
+    _, headers = repair_pdf(buf.getvalue())
+    assert headers["X-Repair-Status"] == "reinterpreted-lossy"
+    assert headers["X-Repair-Warnings"] == "true"
+
+
 def test_decompression_bomb_is_contained(monkeypatch):
     # The bomb decompresses to ~60MB. It is now expanded inside the Tier-1
     # subprocess worker, which is killed by REPAIR_WORKER_TIMEOUT (or, on Linux,
