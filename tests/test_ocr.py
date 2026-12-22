@@ -67,6 +67,22 @@ def test_ocr_preserves_filename(client):
     assert "scan.pdf" in response.headers.get("content-disposition", "")
 
 
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+@pytest.mark.parametrize("lost_from", [b"trailer", b"\nxref"])
+def test_ocr_reads_a_scan_that_lost_its_tail(client, lost_from):
+    """OCRmyPDF got the broken bytes and wrote an invalid file: a 500 for a scan
+    every other tool reads."""
+    scan = _scan(["Annual accounts approved"])
+    response = client.post(
+        "/ocr",
+        files={"file": ("scan.pdf", scan[: scan.rfind(lost_from)], "application/pdf")},
+        data={"options": json.dumps({"language": "english"})},
+    )
+    assert response.status_code == 200
+    with pymupdf.open(stream=response.content, filetype="pdf") as doc:
+        assert "Annual accounts" in doc[0].get_text()
+
+
 def test_ocr_rejects_missing_file(client):
     """OCR endpoint returns 422 when no file is provided."""
     response = client.post("/ocr")

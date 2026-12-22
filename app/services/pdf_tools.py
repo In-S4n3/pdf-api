@@ -2109,7 +2109,8 @@ def ocr_pdf(content: bytes, language: str) -> bytes:
                 f"{'cada parte' if all_pages else 'as partes com páginas para reconhecer'}.",
             )
         mode = "--skip-text" if form_pdf else "--redo-ocr"
-        if stripped:
+        # A broken xref: OCRmyPDF wrote an invalid file from the raw bytes (rc=4, a 500)
+        if stripped or doc.is_repaired:
             content = doc.tobytes()
     finally:
         doc.close()
