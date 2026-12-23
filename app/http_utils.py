@@ -39,7 +39,8 @@ def _parse_part_header(value: str | bytes | None) -> tuple[bytes, dict[bytes, by
 
     RFC 7578 forbids it in a form, but some clients send it: old urllib3 sends nothing
     else for a name with accents, and .NET puts an encoded word in the plain `filename`.
-    The name is only a label here: it never picks a path, and the bytes decide the type.
+    The name never picks a path here: it labels the answer and hints at the type of a file
+    whose bytes are checked anyway.
     """
     kind, options = _parse_options_header(value)
     text = value.decode("latin-1") if isinstance(value, bytes) else value or ""
