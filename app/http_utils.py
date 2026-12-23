@@ -6,6 +6,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Callable
+from email.message import Message
 from functools import partial
 from json import JSONDecodeError
 from pathlib import Path
@@ -14,6 +15,7 @@ from urllib.parse import quote
 
 from fastapi import HTTPException, UploadFile
 from fastapi.responses import Response
+from starlette import formparsers
 from starlette.concurrency import run_in_threadpool
 
 from app.api_errors import ApiError
@@ -27,6 +29,33 @@ MAX_FILENAME_LENGTH = 200
 
 #: A "%" that a lenient Content-Disposition parser would read as an escape.
 _PERCENT_ESCAPE = re.compile("%(?=[0-9a-fA-F]{2})")
+
+
+_parse_options_header = formparsers.parse_options_header
+
+
+def _parse_part_header(value: str | bytes | None) -> tuple[bytes, dict[bytes, bytes]]:
+    """Read `filename*` too, and prefer it, as python-multipart did before 0.0.30.
+
+    RFC 7578 forbids it in a form, but some clients send it: old urllib3 sends nothing
+    else for a name with accents, and .NET puts an encoded word in the plain `filename`.
+    The name never picks a path here: it labels the answer and hints at the type of a file
+    whose bytes are checked anyway.
+    """
+    kind, options = _parse_options_header(value)
+    text = value.decode("latin-1") if isinstance(value, bytes) else value or ""
+    if "filename*" in text.lower():
+        message = Message()
+        message["content-disposition"] = text
+        for key, param in message.get_params(header="content-disposition"):
+            if key == "filename":
+                param = param[-1] if isinstance(param, tuple) else param
+                options[b"filename"] = param.encode("latin-1")
+    return kind, options
+
+
+# Starlette has no option for this: its form parser calls the function by this name.
+formparsers.parse_options_header = _parse_part_header
 
 
 def sanitize_filename(filename: str | None, default: str) -> str:

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pymupdf
+import pytest
 
 from app.services.pdf_tools import redact_pdf
 
@@ -97,3 +98,24 @@ def test_redact_drops_the_signer_details_a_certification_signature_keeps():
 
     assert _copies_left(redact_pdf(source, strategy="email"), "ana@example.com") == []
 
+
+
+@pytest.mark.parametrize("quote", ["(joao@exemplo.pt) '", "0 0 (joao@exemplo.pt) \""])
+def test_text_shown_by_the_quote_operators_is_removed(quote):
+    """PyMuPDF 1.28 left it in the file (#5152): the reason for the pin in pyproject.toml."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((300, 300), "x")  # gives the page a font
+    font = page.get_fonts()[0][4]
+    xref = page.get_contents()[0]
+    doc.update_stream(
+        xref, f"BT /{font} 12 Tf 14 TL 72 700 Td (linha um) Tj {quote} (fica) ' ET".encode()
+    )
+    source = doc.tobytes()
+    assert "joao@exemplo.pt" in pymupdf.open(stream=source).load_page(0).get_text()
+
+    out = pymupdf.open(stream=redact_pdf(source, strategy="email"))
+    text = out[0].get_text()
+    assert "joao" not in text
+    assert b"joao" not in out[0].read_contents()
+    assert "linha um" in text and "fica" in text

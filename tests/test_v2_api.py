@@ -4,6 +4,7 @@ import io
 import json
 
 import pymupdf
+import pytest
 from PIL import Image
 
 import app.router_v2 as router_v2
@@ -135,9 +136,9 @@ def test_v2_post_route_set_matches_the_frontend_contract(client):
         "/v2/redact/preview",
     }
     actual = {
-        route.path
-        for route in client.app.routes
-        if route.path.startswith("/v2/") and "POST" in (route.methods or set())
+        path
+        for path, operations in client.app.openapi()["paths"].items()
+        if path.startswith("/v2/") and "post" in operations
     }
 
     assert actual == expected
@@ -202,3 +203,49 @@ def test_v2_convert_can_infer_type_from_filename(client):
     )
     assert response.status_code == 200
     assert response.content[:5] == b"%PDF-"
+
+
+@pytest.mark.parametrize(
+    ("sent", "returned"),
+    [
+        # urllib3 before 1.25: a name with accents goes out only as filename*
+        ("filename*=utf-8''a%C3%A7%C3%A3o.pdf", "a%C3%A7%C3%A3o.pdf"),
+        # .NET: both, and with accents the plain one is a MIME encoded word
+        (
+            "filename=\"=?utf-8?B?YcOnw6NvLnBkZg==?=\"; filename*=utf-8''a%C3%A7%C3%A3o.pdf",
+            "a%C3%A7%C3%A3o.pdf",
+        ),
+        ("filename*=utf-8''b.pdf; filename=\"a.pdf\"", "b.pdf"),
+        ("FileName*=iso-8859-1'pt'a%E7.pdf", "a%C3%A7.pdf"),
+        ("filename*0*=utf-8''a%C3%A7; filename*1=\"b.pdf\"", "a%C3%A7b.pdf"),
+        ("filename*=utf-8''..%2F..%2Fx%00%0D%0Ay.pdf", "xy.pdf"),
+        ("filename=\"a.pdf\"", "a.pdf"),
+        ("filename=\"filename*.pdf\"", "filename%2A.pdf"),
+    ],
+)
+def test_v2_upload_name_may_come_in_filename_star(client, sample_pdf, sent, returned):
+    """python-multipart ignores filename* since 0.0.30: such a file arrived as text, a 422."""
+    head = f'--B\r\nContent-Disposition: form-data; name="file"; {sent}\r\n'
+    response = client.post(
+        "/v2/echo",
+        content=head.encode() + b"Content-Type: application/pdf\r\n\r\n" + sample_pdf
+        + b"\r\n--B--\r\n",
+        headers={"content-type": "multipart/form-data; boundary=B"},
+    )
+
+    assert response.status_code == 200
+    assert response.content == sample_pdf
+    assert response.headers["content-disposition"].endswith(f"filename*=UTF-8''{returned}")
+
+
+def test_v2_upload_with_a_malformed_filename_star_is_a_bad_request(client, sample_pdf):
+    sent = "filename*=''a; filename*0*=''b"
+    head = f'--B\r\nContent-Disposition: form-data; name="file"; {sent}\r\n\r\n'
+    response = client.post(
+        "/v2/echo",
+        content=head.encode() + sample_pdf + b"\r\n--B--\r\n",
+        headers={"content-type": "multipart/form-data; boundary=B"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_request"
