@@ -20,7 +20,7 @@ import pytest
 from PIL import Image, ImageCms
 
 from app.api_errors import ApiError
-from app.services import pdf_tools
+from app.services import _qpdf_limits, pdf_tools
 from tests._env import can_ocr, pdfa_resources_present
 from tests.test_audit_fixes import (
     _NO_GS,
@@ -696,39 +696,117 @@ _QPDF_TOOLS = {
 }
 
 
+def _deep_tree(depth: int) -> bytes:
+    """Four pages at both ends of a chain of `depth` /Pages nodes. What they inherit comes
+    from three levels: resources and size, a crop box, a rotation."""
+    objects = {1: b"<< /Type /Catalog /Pages 20 0 R >>", 2: _HELVETICA}
+    last = 19 + depth
+    pages = ("um", 20), ("dois", last), ("tres", last), ("quatro", 20)
+    for i, (text, parent) in enumerate(pages):
+        drawn = b"BT /F1 12 Tf 72 700 Td (%s) Tj ET" % text.encode()
+        objects[4 + i] = b"<< /Type /Page /Parent %d 0 R /Contents %d 0 R >>" % (parent, 10 + i)
+        objects[10 + i] = b"<< /Length %d >>\nstream\n%s\nendstream" % (len(drawn), drawn)
+    for k in range(20, last + 1):
+        kids = b"5 0 R 6 0 R" if k == last else b"%d 0 R" % (k + 1)
+        extra = b"/Parent %d 0 R /Count 2" % (k - 1)
+        if k == 20:
+            kids = b"4 0 R %s 7 0 R" % kids
+            extra = b"/Count 4 /MediaBox [0 0 595 842] /Resources << /Font << /F1 2 0 R >> >>"
+        if k == 20 + depth // 2:
+            extra += b" /CropBox [0 0 500 800]"
+        if k == last:
+            extra += b" /Rotate 90"
+        objects[k] = b"<< /Type /Pages /Kids [%s] %s >>" % (kids, extra)
+    return _raw_pdf(objects)
+
+
+def _pages(pdf: bytes, password: str = "") -> list[tuple]:
+    with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+        doc.authenticate(password)
+        return [(page.get_text().strip(), tuple(page.rect), page.rotation) for page in doc]
+
+
+_DEEP_PAGES = [
+    ("um", (0, 0, 595, 842), 0),
+    ("dois", (0, 0, 800, 500), 90),
+    ("tres", (0, 0, 800, 500), 90),
+    ("quatro", (0, 0, 595, 842), 0),
+]
+
+
+@pytest.mark.parametrize("depth", [100, 101, 1000])
 @pytest.mark.parametrize("endpoint", _QPDF_TOOLS)
-def test_a_page_tree_deeper_than_qpdf_reads_is_damaged_in_every_tool(client, endpoint):
-    """qpdf 12.4 refuses more than 100 /Pages nodes in a row: Redact answered 500, Protect
-    invalid_pdf and Unlock unsupported_encryption."""
-
-    def status(depth: int) -> tuple:
-        pdf = _deep_chain(depth)
-        if endpoint == "pdf-unlock":
-            with pymupdf.open(stream=pdf, filetype="pdf") as doc:
-                pdf = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="o")
-        response = _post(client, endpoint, pdf, _QPDF_TOOLS[endpoint])
-        code = None if response.status_code == 200 else _error(response)["code"]
-        return response.status_code, code
-
-    # The chain has no form to fill: past the page tree, that is Fill's own answer.
-    fits = (400, "missing_form_fields") if endpoint == "fill-form" else (200, None)
-    assert status(100) == fits
-    assert status(101) == (422, "damaged_pdf")
+def test_a_page_tree_deeper_than_qpdf_reads_works_in_every_tool(client, endpoint, depth):
+    """qpdf 12.4 refuses more than 100 /Pages nodes in a row."""
+    pdf = _deep_tree(depth)
+    assert _pages(pdf) == _DEEP_PAGES
+    if endpoint == "pdf-unlock":
+        with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+            pdf = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="o")
+    response = _post(client, endpoint, pdf, _QPDF_TOOLS[endpoint])
+    if endpoint == "fill-form":  # no form to fill: past the page tree, that is its own answer
+        assert _error(response)["code"] == "missing_form_fields"
+        return
+    assert response.status_code == 200, response.content[:200]
+    if endpoint != "redact/preview":
+        assert _pages(response.content, "x") == _DEEP_PAGES
 
 
-@pytest.mark.skipif(not can_ocr("eng"), reason="requires the OCR toolchain (Docker)")
-def test_ocr_calls_a_page_tree_deeper_than_qpdf_reads_damaged(client):
-    response = _post(client, "ocr", _deep_chain(101), {"language": "english"})
+@pytest.mark.parametrize("endpoint", _QPDF_TOOLS)
+def test_a_page_tree_of_more_than_1000_levels_is_damaged_in_every_tool(client, endpoint):
+    pdf = _deep_tree(1001)
+    if endpoint == "pdf-unlock":
+        with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+            pdf = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="o")
+    response = _post(client, endpoint, pdf, _QPDF_TOOLS[endpoint])
     assert (response.status_code, _error(response)["code"]) == (422, "damaged_pdf")
 
 
-@pytest.mark.skipif(not pdfa_resources_present(), reason=_NO_GS)
-def test_repair_flattens_a_page_tree_deeper_than_qpdf_reads(client):
-    """What damaged_pdf tells the user to do must lead somewhere."""
-    repaired = _post(client, "pdf-repair", _deep_chain(101))
+@pytest.mark.skipif(not can_ocr("eng"), reason="requires the OCR toolchain (Docker)")
+@pytest.mark.parametrize("depth", [100, 101, 1000])
+def test_ocr_reads_a_page_tree_deeper_than_qpdf_does(client, depth):
+    with (
+        pymupdf.open(stream=_scan(["Contacto"]), filetype="pdf") as scan,
+        pymupdf.open(stream=_deep_chain(depth), filetype="pdf") as doc,
+    ):
+        doc.update_stream(3, b"q Q")  # the page's text
+        doc[0].insert_image(doc[0].rect, pixmap=scan[0].get_pixmap(dpi=150))
+        pdf = doc.tobytes()
+    response = _post(client, "ocr", pdf, {"language": "english"})
+    assert response.status_code == 200, response.content[:200]
+    assert "Contacto" in _pages(response.content)[0][0]
+
+
+@pytest.mark.parametrize("depth", [101, 1001])
+def test_repair_flattens_a_page_tree_deeper_than_qpdf_reads(client, depth):
+    """What damaged_pdf tells the user to do must lead somewhere. Not through Ghostscript,
+    which turns pages its own way and drops the form."""
+    repaired = _post(client, "pdf-repair", _deep_tree(depth))
     assert repaired.status_code == 200
-    assert _texts(repaired.content) == _texts(_deep_chain(101))
+    assert repaired.headers["X-Repair-Status"] == "repaired"
+    assert repaired.headers["X-Repair-Method"] == "pikepdf"
+    assert _pages(repaired.content) == _DEEP_PAGES
     assert _post(client, "protect", repaired.content, {"userPassword": "x"}).status_code == 200
+
+
+def test_only_page_content_is_read_past_15_syntax_errors(monkeypatch):
+    """The limit is the whole process's: it comes back, and not while another page is read."""
+    def limit():
+        return pikepdf.settings.get_qpdf_limits()["parser_max_errors"]
+
+    seen = []
+
+    def parse(depth):
+        seen.append(limit())
+        if depth:
+            _qpdf_limits.parse_content_stream(depth - 1)  # a second reader, and it ends first
+            seen.append(limit())
+
+    monkeypatch.setattr(pikepdf, "parse_content_stream", parse)
+    before = limit()
+    _qpdf_limits.parse_content_stream(1)
+    assert before == limit() == 15
+    assert seen == [2**32 - 1] * 3
 
 
 # --- Convert ---------------------------------------------------------------

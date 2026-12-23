@@ -28,6 +28,7 @@ from collections.abc import Iterator
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ import regex
 
 from app.api_errors import ApiError
 from app.config import get_settings
+from app.services import _qpdf_limits
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +49,9 @@ logger = logging.getLogger(__name__)
 pymupdf.TOOLS.set_icc(True)
 
 MAX_PAGES = 200  # coarse guard; each tool also has a time budget below
-# /Pages nodes from the root down to a page; real files nest a handful. qpdf refuses more
-# than 100 since 12.4 (a constant in QPDF_pages.cc, not one of set_qpdf_limits' settings),
-# as an error the tools took for a bad file or a cipher.
-MAX_PAGE_TREE_DEPTH = 100
+# /Pages nodes from the root down to a page; real files nest a handful, and past 100
+# _qpdf_limits.open_pdf puts them in one list for qpdf.
+MAX_PAGE_TREE_DEPTH = 1_000
 # Page-tree objects _open_pdf walks itself, at ~20 µs each; a bigger tree (a
 # 20 MB /Kids holds millions) is counted by qpdf in a child process.
 MAX_PAGE_TREE_WALK = 5_000
@@ -968,7 +969,9 @@ def _holds_inline_image(doc, xref: int) -> bool:
         return True
     with pikepdf.new() as pdf:
         try:
-            instructions = pikepdf.parse_content_stream(pdf.make_stream(doc.xref_stream(xref)))
+            instructions = _qpdf_limits.parse_content_stream(
+                pdf.make_stream(doc.xref_stream(xref))
+            )
         except Exception:
             return True
         return any(isinstance(i, pikepdf.ContentStreamInlineImage) for i in instructions)
@@ -1455,7 +1458,10 @@ def _qpdf_page_count(content: bytes) -> int | None:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         path = Path(tmp) / "in.pdf"
         path.write_bytes(content)
-        count = "import sys, app.services, pikepdf; print(len(pikepdf.open(sys.argv[1]).pages))"
+        count = (
+            "import sys; from app.services._qpdf_limits import open_pdf; "
+            "print(len(open_pdf(open(sys.argv[1], 'rb').read()).pages))"
+        )
         try:
             result = _spawn(
                 [sys.executable, "-c", count, str(path)],
@@ -2141,6 +2147,15 @@ def ocr_pdf(content: bytes, language: str) -> bytes:
             content = doc.tobytes()
     finally:
         doc.close()
+    # OCRmyPDF opens the file itself: a page tree too deep for qpdf goes in already flat.
+    with suppress(pikepdf.PdfError, pikepdf.PasswordError):
+        try:
+            pikepdf.open(io.BytesIO(content)).close()
+        except pikepdf.PdfError:
+            with _pikepdf_open(content) as pdf:
+                flat = io.BytesIO()
+                pdf.save(flat)
+                content = flat.getvalue()
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         input_path = Path(tmpdir) / "input.pdf"
@@ -2175,8 +2190,6 @@ def ocr_pdf(content: bytes, language: str) -> bytes:
                 _trim_process_output(result.stderr),
             )
             if result.returncode == 2:  # input error the checks above did not predict
-                with suppress(pikepdf.PdfError):
-                    _pikepdf_open(content).close()  # too deep a page tree: damaged_pdf
                 raise ApiError(400, "invalid_pdf", INVALID_PDF_MESSAGE)
             raise ApiError(
                 status_code=500,
@@ -2411,28 +2424,11 @@ def _finish_pdfa(output: bytes, metadata: dict, level: str) -> bytes:
 
 
 def _pikepdf_open(content: bytes, **kwargs):
-    """pikepdf.open, after refusing a page tree deeper than MAX_PAGE_TREE_DEPTH
-    (see there): qpdf walks it on open, to push inherited attributes down."""
-    import pikepdf
-
-    with pikepdf.open(io.BytesIO(content), inherit_page_attributes=False, **kwargs) as pdf:
-        # One level at a time, each node once, so a cycle ends.
-        level, seen = [pdf.Root.get("/Pages")], set()
-        for _ in range(MAX_PAGE_TREE_DEPTH + 1):  # + 1: the pages themselves
-            kids = []
-            for node in level:
-                if not isinstance(node, pikepdf.Dictionary) or node.objgen in seen:
-                    continue
-                if node.is_indirect:
-                    seen.add(node.objgen)
-                if isinstance(children := node.get("/Kids"), pikepdf.Array):
-                    kids.extend(children)
-            if not kids:
-                break
-            level = kids
-        else:
-            raise ApiError(422, "damaged_pdf", DAMAGED_PDF_MESSAGE)
-    return pikepdf.open(io.BytesIO(content), **kwargs)
+    """pikepdf.open, but a page tree deeper than MAX_PAGE_TREE_DEPTH is damaged_pdf."""
+    try:
+        return _qpdf_limits.open_pdf(content, MAX_PAGE_TREE_DEPTH, **kwargs)
+    except _qpdf_limits.PageTreeTooDeep as exc:
+        raise ApiError(422, "damaged_pdf", DAMAGED_PDF_MESSAGE) from exc
 
 
 def _open_pikepdf(content: bytes):
@@ -2627,7 +2623,6 @@ def _set_field_value(field: Any, value: Any) -> None:
     import pikepdf
     from pikepdf.form import (
         CheckboxField,
-        ChoiceField,
         MultipleFieldProxy,
         RadioButtonGroup,
         TextField,
@@ -2647,7 +2642,14 @@ def _set_field_value(field: Any, value: Any) -> None:
                 opt.select()
                 return
         field.value = pikepdf.Name(f"/{str_value}")
-    elif isinstance(field, (ChoiceField, TextField)):
+    elif isinstance(field, TextField):
+        # A negative /MaxLen limits nothing, and pikepdf refuses to fill the field.
+        node = field.obj
+        for _ in range(100):  # a field takes it from its /Parent too; a cycle ends
+            if isinstance(limit := node.get("/MaxLen"), (int, Decimal)) and limit < 0:
+                del node["/MaxLen"]
+            if not isinstance(node := node.get("/Parent"), pikepdf.Dictionary):
+                break
         field.value = str(value)
     else:
         field.value = str(value)
@@ -3323,7 +3325,7 @@ def _without_hidden_copies(doc, compiled_pattern, deadline: float):
                     "censurado sai de todas as cópias. " + _REDACT_AS_IMAGES,
                 )
             try:
-                instructions = list(pikepdf.parse_content_stream(target))
+                instructions = list(_qpdf_limits.parse_content_stream(target))
             except Exception as exc:  # MuPDF draws past a bad token; pikepdf stops
                 raise _content_unreadable() from exc
             pdf.get_warnings()  # empties the list, or it grows from page to page

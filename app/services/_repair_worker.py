@@ -22,6 +22,8 @@ import sys
 import pikepdf
 from pikepdf import jbig2
 
+from app.services._qpdf_limits import open_pdf
+
 # pdf_tools.PASSWORD_PROTECTED_MESSAGE, copied: this child imports pikepdf only
 # (it runs under a memory cap). test_encrypted_pdf_steers_to_unlock keeps them equal.
 _PW_MESSAGE = (
@@ -60,7 +62,7 @@ def _has_syntax_issues(content: bytes) -> bool:
     stray field sent an intact file to Ghostscript, and it came back without its form.
     """
     try:
-        with pikepdf.open(io.BytesIO(content)) as pdf:
+        with open_pdf(content) as pdf:
             # uncompressed: qpdf copies a Flate stream as it is, unread, when it may compress
             pdf.save(
                 os.devnull,
@@ -105,8 +107,13 @@ def _mupdf_pages(content: bytes) -> tuple[int, list[int] | None]:
 def _classify(content: bytes) -> tuple[dict, bytes | None]:
     """Run Tier-1 repair + verdict. Returns (meta_dict, output_bytes_or_None)."""
     declared, mupdf_pages = _mupdf_pages(content)
+    flattened = False
     try:
-        pdf = pikepdf.open(io.BytesIO(content))
+        try:
+            pdf = pikepdf.open(io.BytesIO(content))
+        except pikepdf.PdfError:
+            pdf = open_pdf(content)  # opens it if the page tree was only too deep for qpdf
+            flattened = True
     except pikepdf.PasswordError:  # SIBLING of PdfError — own handler, FIRST
         return {"outcome": "error", "status": 400, "code": "password_protected_pdf",
                 "message": _PW_MESSAGE}, None
@@ -121,7 +128,7 @@ def _classify(content: bytes) -> tuple[dict, bytes | None]:
             # does not see qpdf's pages in qpdf's order (a /Count 3 over 4, a null
             # /Kids entry) with «use Reparar». qpdf's save keeps the tree as it is:
             # rebuild it as one /Kids list, /Count exact.
-            rebuilt = mupdf_pages != [page.objgen[0] for page in pdf.pages]
+            rebuilt = flattened or mupdf_pages != [page.objgen[0] for page in pdf.pages]
             if rebuilt:
                 pages = [page.obj for page in pdf.pages]
                 pdf.Root.Pages.Kids = pikepdf.Array(pages)
