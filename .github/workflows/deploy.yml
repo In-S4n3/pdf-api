@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+# One at a time: the last step sends traffic to the latest revision, which must be the one checked
+concurrency:
+  group: deploy-${{ github.ref }}
+
 env:
   PROJECT_ID: tudopdf-api
   REGION: europe-west1
@@ -67,13 +71,27 @@ jobs:
           docker build --platform linux/amd64 -t "$IMAGE" .
           docker push "$IMAGE"
 
-      - name: Deploy to Cloud Run
+      # No single revision with all the traffic, no deploy: there would be nothing to go back to
+      - name: Note the revision that has the traffic now
+        id: before
+        run: |
+          gcloud run services describe "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+            --format json > /tmp/service.json
+          REVISION="$(jq -er '.status.traffic[] | select(.percent == 100) | .revisionName' /tmp/service.json)"
+          URL="$(jq -er '.status.url' /tmp/service.json)"
+          echo "Serving now: $REVISION at $URL"
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to Cloud Run, without traffic
         id: deploy
         uses: google-github-actions/deploy-cloudrun@2028e2d7d30a78c6910e0632e48dd561b064884d  # v3.0.1
         with:
           service: "${{ env.SERVICE }}"
           region: "${{ env.REGION }}"
           image: "${{ env.GAR_LOCATION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/${{ env.SERVICE }}:${{ github.sha }}"
+          tag: candidate
+          no_traffic: true
           timeout: 285s  # above OCR_SUBPROCESS_TIMEOUT; same as service.yaml
           env_vars: |-
             ENVIRONMENT=production
@@ -86,14 +104,34 @@ jobs:
             --execution-environment=gen2
             --concurrency=1
 
-      - name: Output service URL
-        run: echo "Service URL ${{ steps.deploy.outputs.url }}"
-
-      - name: Smoke test health and fail-closed auth
+      # If this fails, the previous revision keeps all the traffic
+      - name: Check the new revision
+        env:
+          CANDIDATE_URL: "${{ steps.deploy.outputs.url }}"
         run: |
-          SERVICE_URL="${{ steps.deploy.outputs.url }}"
-          curl --fail --silent --show-error --retry 5 --retry-delay 2 "$SERVICE_URL/v2/health" >/dev/null
-          STATUS="$(curl --silent --show-error --output /tmp/pdf-api-auth.json --write-out '%{http_code}' \
-            --request POST "$SERVICE_URL/v2/echo" \
-            --form 'file=@tests/fixtures/sample.pdf;type=application/pdf')"
-          test "$STATUS" = "401"
+          # Without the tag's own URL the action gives the service's, which is the previous revision
+          case "$CANDIDATE_URL" in
+            *://candidate---*) echo "New revision at $CANDIDATE_URL" ;;
+            *) echo "No URL for the new revision: $CANDIDATE_URL"; exit 1 ;;
+          esac
+          bash .github/scripts/smoke.sh "$CANDIDATE_URL"
+
+      - name: Send the traffic to the new revision
+        id: traffic
+        run: |
+          gcloud run services update-traffic "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+            --to-latest --remove-tags=candidate
+
+      - name: Check the public address
+        env:
+          SERVICE_URL: "${{ steps.before.outputs.url }}"
+        run: bash .github/scripts/smoke.sh "$SERVICE_URL"
+
+      - name: Give the traffic back
+        if: (failure() || cancelled()) && steps.traffic.outcome != 'skipped'
+        env:
+          PREVIOUS: "${{ steps.before.outputs.revision }}"
+        run: |
+          gcloud run services update-traffic "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+            --to-revisions "$PREVIOUS=100"
+          echo "The traffic is back on $PREVIOUS"

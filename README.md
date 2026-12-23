@@ -13,6 +13,7 @@ docker compose up --build
 The API will be available at `http://localhost:8000`.
 
 - Health check: `GET /health` / `GET /v2/health` — `{"status": "ok"}` only (no versions, no subprocesses)
+- Office check: `GET /v2/health/office` — 200 once this instance has converted a small document, else the error a customer would get; `deploy.yml` asks it of a new revision before the revision gets traffic
 - API docs in development: `GET /docs`
 - Echo test: `POST /echo` (multipart file upload)
 - V2 tools: `POST /v2/<tool>`

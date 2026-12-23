@@ -116,7 +116,10 @@ async def request_id_middleware(request: Request, call_next):
     """Attach a request id to every response for easier debugging."""
     request.state.request_id = request.headers.get("X-Request-ID") or str(uuid4())
     # Read by _spawn in the worker thread: call_next and the threadpool copy this context.
-    CANCEL_CHECK_URL.set(request.headers.get("X-Cancel-Check"))
+    # POST only: those are the routes that ask for the key, and the check sends it along.
+    CANCEL_CHECK_URL.set(
+        request.headers.get("X-Cancel-Check") if request.method == "POST" else None
+    )
     CALLER_GONE.set(threading.Event())
     try:
         response = await _reject_before_body(request) or await call_next(request)

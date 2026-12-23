@@ -12,6 +12,8 @@ ARG INSTALL_DEV=false
 # Install system dependencies (PDF processing tools)
 # Carlito/Caladea are metric-compatible with Word's Calibri/Cambria; Droid Sans Fallback draws
 # Chinese and Japanese (Ghostscript's own Recommends). tini is PID 1 (see ENTRYPOINT).
+# Font folders get whole-second times, all that an image keeps: otherwise the font cache is stale
+# and LibreOffice reads every font again on each conversion.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ghostscript \
     tesseract-ocr \
@@ -35,6 +37,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     libxcb1 \
     tini \
+    && find /usr/share/fonts /usr/local/share/fonts -type d -exec touch -d 2026-01-01 {} + \
+    && fc-cache -sf \
     && rm -rf /var/lib/apt/lists/*
 
 # Fail the build if the installed Ghostscript is older than the bookworm-security floor that

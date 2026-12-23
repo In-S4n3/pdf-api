@@ -16,6 +16,7 @@ from app.services.pdf_tools import (
     _iter_matches,
     _open_pdf,
     check_hidden_copies,
+    check_office,
     compress_pdf,
     convert_pdf_to_pdfa,
     convert_to_pdf,
@@ -71,6 +72,13 @@ _PREVIEW_MATCH_CAP = PREVIEW_MATCH_CAP
 async def health_v2():
     # Status only: no versions (they told an attacker which CVEs to try) and no
     # subprocesses (each unauthenticated call started gs, tesseract and soffice).
+    return {"status": "ok"}
+
+
+@router.get("/health/office")
+async def health_office_v2():
+    # The deploy asks this of a new revision before it gets any traffic.
+    await run_service(check_office)
     return {"status": "ok"}
 
 
