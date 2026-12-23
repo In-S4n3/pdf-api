@@ -28,6 +28,7 @@ from collections.abc import Iterator
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -1654,6 +1655,13 @@ def flatten_pdf(content: bytes) -> bytes:
         doc.close()
 
 
+_OFFICE_SANDBOX = Path(__file__).with_name("_office_sandbox.py")
+
+
+def _in_office_sandbox(folder: str, command: list[str]) -> list[str]:
+    return [sys.executable, "-I", str(_OFFICE_SANDBOX), folder, *command]
+
+
 def _convert_office(content: bytes, content_type: str) -> bytes:
     ext = MIME_TO_EXT[content_type]
 
@@ -1663,22 +1671,28 @@ def _convert_office(content: bytes, content_type: str) -> bytes:
         input_path.write_bytes(content)
 
         result = _run_command(
-            [
-                "soffice",
-                "--headless",
-                "--norestore",
-                f"--infilter={OFFICE_INFILTER[ext]}",
-                "--convert-to",
-                "pdf",
-                "--outdir",
+            _in_office_sandbox(
                 tmpdir,
-                f"-env:UserInstallation=file://{tmpdir}/profile",
-                str(input_path),
-            ],
+                [
+                    "soffice",
+                    "--headless",
+                    "--norestore",
+                    f"--infilter={OFFICE_INFILTER[ext]}",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    tmpdir,
+                    f"-env:UserInstallation=file://{tmpdir}/profile",
+                    str(input_path),
+                ],
+            ),
             timeout=TOOL_SUBPROCESS_TIMEOUT,
             tmpdir=tmpdir,
         )
 
+        if result.returncode == os.EX_UNAVAILABLE:
+            logger.error("convert: %s", _trim_process_output(result.stderr))
+            raise ApiError(503, "tool_unavailable", TOOL_UNAVAILABLE_MESSAGE)
         if result.returncode != 0 or not output_path.exists():
             stderr = _trim_process_output(result.stderr)
             logger.warning("soffice failed (rc=%s): %s", result.returncode, stderr)
@@ -1692,6 +1706,16 @@ def _convert_office(content: bytes, content_type: str) -> bytes:
             raise ApiError(500, "conversion_failed", "Falha na conversão do documento.")
 
         return output_path.read_bytes()
+
+
+@lru_cache  # anyone can ask, so a success is kept: one conversion per instance
+def check_office() -> None:
+    """Convert a small document, or raise what a customer's document would raise."""
+    from docx import Document
+
+    buf = io.BytesIO()
+    Document().save(buf)
+    convert_to_pdf(buf.getvalue(), None, "check.docx")
 
 
 def _sanitize_image(content: bytes) -> bytes:
