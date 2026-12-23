@@ -2,6 +2,7 @@
 
 import io
 import json
+from decimal import Decimal
 
 import pikepdf
 import pymupdf
@@ -246,8 +247,10 @@ def test_fill_nonexistent_field_skipped(client):
     assert "John Doe" in text
 
 
+@pytest.mark.parametrize("comb", [False, True])
+@pytest.mark.parametrize("limit", [-1, Decimal("-0.5")])
 @pytest.mark.parametrize("on_parent", [False, True])
-def test_fill_a_field_whose_max_length_is_negative(client, on_parent):
+def test_fill_a_field_whose_max_length_is_negative(client, on_parent, limit, comb):
     """pikepdf refuses such a field: a 500 for a form every viewer fills."""
     with pikepdf.open(io.BytesIO(_make_pdf_with_text_field("Name"))) as pdf:
         field = pdf.Root.AcroForm.Fields[0]
@@ -256,7 +259,9 @@ def test_fill_a_field_whose_max_length_is_negative(client, on_parent):
             owner = pdf.make_indirect(pikepdf.Dictionary(Kids=pikepdf.Array([field])))
             field.Parent = owner
             pdf.Root.AcroForm.Fields = pikepdf.Array([owner])
-        owner.MaxLen = -1
+        owner.MaxLen = limit
+        if comb:
+            owner.Ff = 1 << 24
         buf = io.BytesIO()
         pdf.save(buf)
     response = client.post(

@@ -52,6 +52,9 @@ MAX_PAGES = 200  # coarse guard; each tool also has a time budget below
 # /Pages nodes from the root down to a page; real files nest a handful, and past 100
 # _qpdf_limits.open_pdf puts them in one list for qpdf.
 MAX_PAGE_TREE_DEPTH = 1_000
+# The tools that only use MuPDF take deeper trees, but MuPDF recurses: 100 000 levels end the
+# process, and 40 000 take half a minute.
+MAX_COUNTED_TREE_DEPTH = 10_000
 # Page-tree objects _open_pdf walks itself, at ~20 µs each; a bigger tree (a
 # 20 MB /Kids holds millions) is counted by qpdf in a child process.
 MAX_PAGE_TREE_WALK = 5_000
@@ -1452,15 +1455,15 @@ def _check_page_tree(doc, content: bytes, *, hidden_pages_ok: bool = False) -> N
 def _qpdf_page_count(content: bytes) -> int | None:
     """Pages qpdf finds following the page tree's kids; None when it cannot tell.
 
-    In a child process: qpdf recurses down the tree, and one 40 000 levels deep
-    overflowed its stack and killed this API worker (SIGBUS) mid-request.
+    In a child process, under a memory limit. More than MAX_COUNTED_TREE_DEPTH levels
+    are not counted: the callers then refuse the file.
     """
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         path = Path(tmp) / "in.pdf"
         path.write_bytes(content)
         count = (
             "import sys; from app.services._qpdf_limits import open_pdf; "
-            "print(len(open_pdf(open(sys.argv[1], 'rb').read()).pages))"
+            f"print(len(open_pdf(open(sys.argv[1], 'rb').read(), {MAX_COUNTED_TREE_DEPTH}).pages))"
         )
         try:
             result = _spawn(
@@ -2623,6 +2626,7 @@ def _set_field_value(field: Any, value: Any) -> None:
     import pikepdf
     from pikepdf.form import (
         CheckboxField,
+        FormFieldFlag,
         MultipleFieldProxy,
         RadioButtonGroup,
         TextField,
@@ -2650,6 +2654,8 @@ def _set_field_value(field: Any, value: Any) -> None:
                 del node["/MaxLen"]
             if not isinstance(node := node.get("/Parent"), pikepdf.Dictionary):
                 break
+        if field.is_combed and field.max_length is None:  # no cells to lay the text out in
+            field.obj.Ff = int(field.flags) & ~int(FormFieldFlag.tx_comb)
         field.value = str(value)
     else:
         field.value = str(value)

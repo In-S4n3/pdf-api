@@ -5,6 +5,7 @@ Page tree: qpdf reads 100 /Pages nodes in a row, a constant that no setting chan
 OCRmyPDF, a process of its own, loads this module as a plugin (ocr_pdf).
 """
 
+import copy
 import io
 import threading
 
@@ -41,14 +42,15 @@ def parse_content_stream(*args):
                 settings.set_qpdf_limits(**_before)
 
 
-class PageTreeTooDeep(Exception):
-    pass
+class PageTreeTooDeep(pikepdf.PdfError):
+    """Deeper than the caller accepts, or endless."""
 
 
 def open_pdf(content: bytes, max_depth: int | None = None, **kwargs) -> pikepdf.Pdf:
     """pikepdf.open, with a page tree deeper than qpdf reads put in one list first.
 
-    More than max_depth /Pages nodes in a row raise PageTreeTooDeep.
+    More than max_depth /Pages nodes in a row raise PageTreeTooDeep, as does a tree that
+    comes back to a /Kids array.
     """
     try:
         return pikepdf.open(io.BytesIO(content), **kwargs)
@@ -56,6 +58,7 @@ def open_pdf(content: bytes, max_depth: int | None = None, **kwargs) -> pikepdf.
         # Without the attributes pushed down, opening does not walk the tree.
         pdf = pikepdf.open(io.BytesIO(content), inherit_page_attributes=False, **kwargs)
         try:
+            _climb_to_the_root(pdf)
             depth = _page_tree_depth(pdf)
             if depth <= MAX_QPDF_PAGE_TREE_DEPTH:
                 raise  # the error was another
@@ -76,6 +79,15 @@ def _kids(node) -> list | None:
     return list(kids) if isinstance(kids, pikepdf.Array) else []
 
 
+def _climb_to_the_root(pdf) -> None:
+    """/Pages may point inside the tree; qpdf climbs from there too."""
+    node, seen = pdf.Root.get("/Pages"), set()
+    while isinstance(node, pikepdf.Dictionary) and node.objgen not in seen:
+        seen.add(node.objgen)
+        pdf.Root.Pages = node
+        node = node.get("/Parent")
+
+
 def _page_tree_depth(pdf) -> int:
     """One level at a time, each node once, so a cycle ends."""
     depth, level, seen = 0, [pdf.Root.get("/Pages")], set()
@@ -86,6 +98,12 @@ def _page_tree_depth(pdf) -> int:
                 continue
             if node.is_indirect:
                 seen.add(node.objgen)
+            array = node["/Kids"]
+            if isinstance(array, pikepdf.Array) and array.is_indirect:
+                # A direct node has no number to know it by, so a cycle shows here.
+                if array.objgen in seen:
+                    raise PageTreeTooDeep("Loop detected in /Pages structure")
+                seen.add(array.objgen)
             nodes = True
             below += kids
         depth, level = depth + nodes, below
@@ -95,18 +113,17 @@ def _page_tree_depth(pdf) -> int:
 def _flatten_page_tree(pdf) -> None:
     """Every page a kid of the root, in order, with what it inherited written on it."""
     root = pdf.Root.Pages
-    pages, seen, stack = [], set(), [(root, {})]
+    pages, listed, seen, stack = [], set(), set(), [(root, {})]
     while stack:
         node, above = stack.pop()
         if (kids := _kids(node)) is None:
             if isinstance(node, pikepdf.Dictionary):
                 if not node.is_indirect:
                     node = pdf.make_indirect(node)
-                for key, value in above.items():
-                    if key not in node:
-                        node[key] = value
-                node.Parent = root
-            pages.append(node)
+                elif node.objgen in listed:  # each copy inherits from its own parent
+                    node = pdf.make_indirect(copy.copy(node))
+                listed.add(node.objgen)
+            pages.append((node, above))
             continue
         if node.objgen in seen:
             raise pikepdf.PdfError("Loop detected in /Pages structure")  # as qpdf does
@@ -121,5 +138,11 @@ def _flatten_page_tree(pdf) -> None:
                 own[key] = value
         above = above | own
         stack += [(kid, above) for kid in reversed(kids)]
-    root.Kids = pikepdf.Array(pages)
+    for page, above in pages:  # after the copies, which must not take the first one's
+        if isinstance(page, pikepdf.Dictionary):
+            for key, value in above.items():
+                if key not in page:
+                    page[key] = value
+            page.Parent = root
+    root.Kids = pikepdf.Array([page for page, _ in pages])
     root.Count = len(pages)
