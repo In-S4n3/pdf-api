@@ -22,7 +22,7 @@ async def verify_api_key(
     api_key: ApiKeyHeaderDep,
     bearer: BearerTokenDep,
 ) -> str:
-    """Validate X-API-Key header against configured API_KEY.
+    """Validate X-API-Key header against configured API_KEY (or API_KEY_NEXT).
 
     Returns the validated key on success.
     Raises 401 if missing or invalid.
@@ -51,5 +51,7 @@ def check_api_key(provided_api_key: str | None) -> None:
 
     if not provided_api_key:
         raise HTTPException(status_code=401, detail="X-API-Key header missing")
-    if not secrets.compare_digest(provided_api_key.encode(), configured_api_key.encode()):
+    accepted = [key for key in (configured_api_key, settings.api_key_next) if key]
+    # A list, not a generator: every key is compared, so the time does not tell which matched.
+    if not any([secrets.compare_digest(provided_api_key.encode(), k.encode()) for k in accepted]):
         raise HTTPException(status_code=401, detail="Invalid API key")

@@ -1136,9 +1136,12 @@ def _trim_process_output(value: str, limit: int = 500) -> str:
 #: «Cancelar» in TudoPDF aborts its fetch, but Cloud Run never passes a client
 #: disconnect to the container over HTTP/1.1 (docs.cloud.google.com/run/docs/
 #: troubleshooting), and an abandoned 25-page OCR held one of the two instances
-#: for ~90 s. So the caller names a URL in X-Cancel-Check (main.py sets both per
+#: for ~90 s. So the caller names a URL in X-Cancel-Check (main.py sets all three per
 #: request); while a tool runs, _spawn asks it and stops the tool once cancelled.
 CANCEL_CHECK_URL: ContextVar[str | None] = ContextVar("cancel_check_url", default=None)
+#: The key the caller presented, sent back with the check: TudoPDF knows that one even
+#: mid-rotation, and a caller holding one key can never have the other sent anywhere.
+CALLER_KEY: ContextVar[str] = ContextVar("caller_key", default="")
 CALLER_GONE: ContextVar[threading.Event | None] = ContextVar("caller_gone", default=None)
 CANCEL_POLL_SECONDS = 2
 CANCEL_CHECK_TIMEOUT = 1.5
@@ -1216,12 +1219,11 @@ def _ask_cancelled(parts: urllib.parse.SplitResult, addresses: list, key: str) -
     return json.loads(body)["cancelled"] is True
 
 
-def _poll_cancel(url: str, gone: threading.Event, done: threading.Event) -> None:
+def _poll_cancel(url: str, key: str, gone: threading.Event, done: threading.Event) -> None:
     """Set `gone` once the caller answers {"cancelled": true}. Anything else —
     an error, a timeout, a non-200, odd JSON — means keep going, warned once.
     Only the exception's type is logged: its text can echo the response."""
     parts = urllib.parse.urlsplit(url)
-    key = get_settings().api_key or ""
     try:
         # Once per job, in this thread: the stdlib cannot cancel getaddrinfo, so
         # a hung resolver holds this daemon thread until it returns, never the job.
@@ -1299,7 +1301,9 @@ def _spawn(
                 resource.prlimit(proc.pid, resource.RLIMIT_AS, (mem_bytes, mem_bytes))
         if caller_gone is not None and cancel_url:
             threading.Thread(
-                target=_poll_cancel, args=(cancel_url, caller_gone, done), daemon=True
+                target=_poll_cancel,
+                args=(cancel_url, CALLER_KEY.get(), caller_gone, done),
+                daemon=True,
             ).start()
         # Wake every 0.5 s to see whether the caller cancelled (retrying
         # communicate() loses no output); the timeout still ends it at `deadline`.

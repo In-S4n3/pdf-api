@@ -51,6 +51,7 @@ DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
 class Settings:
     environment: str
     api_key: str
+    api_key_next: str
     debug: bool
     strict_api_key: bool
     max_upload_bytes: int
@@ -67,6 +68,8 @@ def get_settings() -> Settings:
     return Settings(
         environment=environment,
         api_key=api_key,
+        # Accepted beside API_KEY while the key is being changed; unset otherwise.
+        api_key_next=os.environ.get("API_KEY_NEXT", "").strip(),
         debug=environment == "development",
         strict_api_key=strict_api_key,
         max_upload_bytes=_read_optional_int("MAX_UPLOAD_BYTES") or DEFAULT_MAX_UPLOAD_BYTES,
