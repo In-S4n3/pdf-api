@@ -184,6 +184,18 @@ def test_ocr_keeps_a_scan_drawn_after_many_syntax_errors():
             assert min(page.get_pixmap(dpi=50, colorspace=pymupdf.csGRAY).samples) < 128
 
 
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+@pytest.mark.parametrize("bad", [b"/x Tr", b"(3) Tr", b"Tr"])
+def test_ocr_reads_a_scan_with_a_bad_text_render_mode(bad):
+    """OCRmyPDF 17.15 stopped at a Tr without a number: a 500 for a page every viewer shows."""
+    with pymupdf.open(stream=_scan(["Annual accounts approved"]), filetype="pdf") as doc:
+        xref = doc[0].get_contents()[0]
+        doc.update_stream(xref, doc.xref_stream(xref) + b"\nBT " + bad + b" ET\n")
+        source = doc.tobytes()
+    with pymupdf.open(stream=pdf_tools.ocr_pdf(source, "english"), filetype="pdf") as doc:
+        assert "accounts" in doc[0].get_text()
+
+
 def _scan_with_second_page(kind: str) -> bytes:
     doc = pymupdf.open(stream=_scan(["Annual accounts approved"]), filetype="pdf")
     page = doc.new_page(width=595, height=842)

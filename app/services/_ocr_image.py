@@ -1,10 +1,31 @@
-"""OCRmyPDF plugin (ocr_pdf): the image Tesseract reads is scaled to the page, not cut to it."""
+"""OCRmyPDF plugin (ocr_pdf): the image Tesseract reads is scaled to the page, not cut to it,
+and a text render mode that is not a number is dropped."""
 
 import math
 
-from ocrmypdf import hookimpl
+from ocrmypdf import _graft, hookimpl
 from ocrmypdf._pipeline import calculate_raster_dpi
 from PIL import Image, ImageOps
+
+_parse = _graft.parse_content_stream
+
+
+def _is_bad_render_mode(instruction) -> bool:
+    if str(instruction.operator) != "Tr":
+        return False
+    try:
+        int(instruction.operands[0])
+    except (IndexError, TypeError, ValueError):
+        return True
+    return False
+
+
+def _parse_without_bad_render_modes(*args):
+    return [i for i in _parse(*args) if not _is_bad_render_mode(i)]
+
+
+# OCRmyPDF 17.15 ends with an error on such a Tr, which viewers ignore. Remove with 17.16.
+_graft.parse_content_stream = _parse_without_bad_render_modes
 
 
 @hookimpl(wrapper=True)
