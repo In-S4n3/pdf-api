@@ -135,9 +135,9 @@ def test_v2_post_route_set_matches_the_frontend_contract(client):
         "/v2/redact/preview",
     }
     actual = {
-        route.path
-        for route in client.app.routes
-        if route.path.startswith("/v2/") and "POST" in (route.methods or set())
+        path
+        for path, operations in client.app.openapi()["paths"].items()
+        if path.startswith("/v2/") and "post" in operations
     }
 
     assert actual == expected

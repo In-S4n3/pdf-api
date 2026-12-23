@@ -16,9 +16,13 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 
 import pikepdf
+from pikepdf import jbig2
+
+from app.services._qpdf_limits import open_pdf
 
 # pdf_tools.PASSWORD_PROTECTED_MESSAGE, copied: this child imports pikepdf only
 # (it runs under a memory cap). test_encrypted_pdf_steers_to_unlock keeps them equal.
@@ -28,16 +32,48 @@ _PW_MESSAGE = (
 )
 
 
+class _UncheckedJbig2(jbig2.JBIG2DecoderInterface):
+    """Decoding every stream asks for jbig2dec, which the image does not have, and the error
+    ended this worker. The bytes only go to os.devnull: a JBIG2 image counts as sound."""
+
+    def check_available(self):
+        pass
+
+    def decode_jbig2(self, *_args):
+        return b""
+
+
+jbig2.set_decoder(_UncheckedJbig2())
+
+
+class _DiscardingParser(pikepdf.StreamParser):
+    def handle_object(self, *_args):
+        pass
+
+    def handle_eof(self):
+        pass
+
+
 def _has_syntax_issues(content: bytes) -> bool:
-    """True if the INPUT already has detectable syntax problems (drives already-healthy)."""
+    """True if the file's structure, streams or page content have syntax problems.
+
+    Not check_pdf_syntax: since pikepdf 10.18 it also reports bookmarks, forms,
+    attachments and page labels, which save() keeps as they are. Taken for damage, one
+    stray field sent an intact file to Ghostscript, and it came back without its form.
+    """
     try:
-        pdf = pikepdf.open(io.BytesIO(content))
+        with open_pdf(content) as pdf:
+            # uncompressed: qpdf copies a Flate stream as it is, unread, when it may compress
+            pdf.save(
+                os.devnull,
+                stream_decode_level=pikepdf.StreamDecodeLevel.all,
+                compress_streams=False,
+            )
+            for page in pdf.pages:
+                page.parse_contents(_DiscardingParser())
+            return bool(pdf.get_warnings())
     except pikepdf.PdfError:
         return True
-    try:
-        return len(pdf.check_pdf_syntax()) > 0
-    finally:
-        pdf.close()
 
 
 # qpdf warnings that mean content was lost, not just the xref rebuilt: an
@@ -71,8 +107,13 @@ def _mupdf_pages(content: bytes) -> tuple[int, list[int] | None]:
 def _classify(content: bytes) -> tuple[dict, bytes | None]:
     """Run Tier-1 repair + verdict. Returns (meta_dict, output_bytes_or_None)."""
     declared, mupdf_pages = _mupdf_pages(content)
+    flattened = False
     try:
-        pdf = pikepdf.open(io.BytesIO(content))
+        try:
+            pdf = pikepdf.open(io.BytesIO(content))
+        except pikepdf.PdfError:
+            pdf = open_pdf(content)  # opens it if the page tree was only too deep for qpdf
+            flattened = True
     except pikepdf.PasswordError:  # SIBLING of PdfError — own handler, FIRST
         return {"outcome": "error", "status": 400, "code": "password_protected_pdf",
                 "message": _PW_MESSAGE}, None
@@ -87,7 +128,7 @@ def _classify(content: bytes) -> tuple[dict, bytes | None]:
             # does not see qpdf's pages in qpdf's order (a /Count 3 over 4, a null
             # /Kids entry) with «use Reparar». qpdf's save keeps the tree as it is:
             # rebuild it as one /Kids list, /Count exact.
-            rebuilt = mupdf_pages != [page.objgen[0] for page in pdf.pages]
+            rebuilt = flattened or mupdf_pages != [page.objgen[0] for page in pdf.pages]
             if rebuilt:
                 pages = [page.obj for page in pdf.pages]
                 pdf.Root.Pages.Kids = pikepdf.Array(pages)
@@ -113,12 +154,12 @@ def _classify(content: bytes) -> tuple[dict, bytes | None]:
     input_dirty = _has_syntax_issues(content)
     reopened = pikepdf.open(io.BytesIO(out_bytes))
     try:
-        output_dirty = len(reopened.check_pdf_syntax()) > 0
         n = len(reopened.pages)
     finally:
         reopened.close()
 
-    if output_dirty or n == 0:  # residual damage save() couldn't fix -> deeper repair
+    # residual damage save() couldn't fix -> deeper repair
+    if n == 0 or _has_syntax_issues(out_bytes):
         return {"outcome": "escalate", "baseline": m}, None
 
     if n < m:

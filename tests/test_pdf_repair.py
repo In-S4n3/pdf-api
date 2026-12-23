@@ -1,9 +1,12 @@
 # tests/test_pdf_repair.py
 import io
+import re
 import time
 import zlib
 from pathlib import Path
 
+import pikepdf
+import pymupdf
 import pytest
 
 import app.services.pdf_tools as pdf_tools  # for monkeypatching repair timeouts
@@ -55,6 +58,107 @@ def test_truncated_escalates_to_ghostscript():
     assert headers["X-Repair-Method"] == "ghostscript"
     assert headers["X-Repair-Pages"] == "3/3"   # was "3" — M4: k/baseline when baseline known
     assert out[:5] == b"%PDF-"
+
+
+def test_a_stray_form_field_does_not_send_the_file_to_ghostscript():
+    """pikepdf 10.18's check_pdf_syntax also reports a field missing from /AcroForm
+    /Fields: an intact file was reinterpreted, and its form was gone."""
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page().obj
+    page.Annots = pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, FT=pikepdf.Name.Tx,
+        T=pikepdf.String("Nome"), Rect=pikepdf.Array([10, 10, 90, 30])))])
+    pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([]))
+    buf = io.BytesIO()
+    pdf.save(buf)
+    out, headers = repair_pdf(buf.getvalue())
+    assert headers["X-Repair-Status"] == "already-healthy"
+    with pikepdf.open(io.BytesIO(out)) as repaired:
+        assert str(repaired.pages[0].obj.Annots[0].T) == "Nome"
+
+
+def test_an_unreadable_compressed_image_is_not_already_healthy():
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page().obj
+    image = pdf.make_stream(b"")
+    image.write(b"\x78\x9c not deflate data", filter=pikepdf.Name.FlateDecode)
+    image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    image.Width = image.Height = image.BitsPerComponent = 8
+    image.ColorSpace = pikepdf.Name.DeviceGray
+    page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.Contents = pdf.make_stream(b"q 90 0 0 90 0 0 cm /Im Do Q")
+    buf = io.BytesIO()
+    pdf.save(buf)
+    _, headers = repair_pdf(buf.getvalue())
+    assert headers["X-Repair-Status"] == "reinterpreted-lossy"
+    assert headers["X-Repair-Warnings"] == "true"
+
+
+def _page_with_image(data: bytes, image_filter) -> bytes:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page().obj
+    image = pdf.make_stream(b"")
+    image.write(data, filter=image_filter)
+    image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    image.Width = image.Height = 8
+    image.BitsPerComponent = 1
+    image.ColorSpace = pikepdf.Name.DeviceGray
+    page.Resources = pikepdf.Dictionary(
+        ExtGState=pikepdf.Dictionary(G=pdf.make_indirect(pikepdf.Dictionary(CA=1))),
+        XObject=pikepdf.Dictionary(Im=image))
+    page.Contents = pdf.make_stream(b"q 90 0 0 90 0 0 cm /Im Do Q")
+    buf = io.BytesIO()
+    pdf.save(buf, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_jbig2_image_needs_no_decoder(damaged):
+    """pikepdf 10.18 asks for jbig2dec when it decodes every stream; without it the worker
+    ended, and an intact scan was "unrecoverable"."""
+    content = _page_with_image(b"\x00" * 30, pikepdf.Name.JBIG2Decode)
+    if damaged:
+        content = content[: content.rfind(b"startxref")] + b"startxref\n7\n%%EOF\n"
+    out, headers = repair_pdf(content)
+    assert headers["X-Repair-Status"] == ("repaired" if damaged else "already-healthy")
+    with pikepdf.open(io.BytesIO(out)) as pdf:
+        assert pdf.pages[0].Resources.XObject.Im.read_raw_bytes() == b"\x00" * 30
+
+
+def test_a_bad_byte_in_the_resources_does_not_cost_the_page_its_image():
+    content = _page_with_image(b"\x00" * 8, None)
+    content, changed = re.subn(rb"(/G \d+) 0 R", b"\\1 \x1e R", content)
+    assert changed == 1
+    with pikepdf.open(io.BytesIO(repair_pdf(content)[0])) as pdf:
+        assert "/Im" in pdf.pages[0].Resources.XObject
+
+
+def test_blank_pages_out_of_a_file_that_declares_more_are_no_repair():
+    with pymupdf.open() as doc:
+        doc.new_page()
+        blank = doc.tobytes()
+    assert pdf_tools._repair_with_ghostscript(blank, 1)[1]["X-Repair-Pages"] == "1/1"
+    with pytest.raises(ApiError) as exc:
+        pdf_tools._repair_with_ghostscript(blank, 3)
+    assert exc.value.code == "unrecoverable_pdf"
+
+
+@pytest.mark.parametrize("content", [
+    b"q 90 0 0 90 0 0 cm BI /W 8 /H 8 /BPC 1 /CS /G ID \x00\x00\x00\x00\x00\x00\x00\x00 EI Q",
+    b"/S sh",
+])
+def test_an_inline_image_or_a_shading_is_no_blank_page(content):
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page().obj
+    page.Contents = pdf.make_stream(content)
+    page.Resources = pikepdf.Dictionary(Shading=pikepdf.Dictionary(S=pikepdf.Dictionary(
+        ShadingType=2, ColorSpace=pikepdf.Name.DeviceGray, Coords=[0, 0, 90, 90],
+        Extend=[True, True],
+        Function=pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0], C1=[0.5], N=1))))
+    buf = io.BytesIO()
+    pdf.save(buf)
+    _, headers = pdf_tools._repair_with_ghostscript(buf.getvalue(), 3)
+    assert headers["X-Repair-Pages"] == "1/3"
 
 
 def test_decompression_bomb_is_contained(monkeypatch):

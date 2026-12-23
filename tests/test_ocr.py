@@ -67,6 +67,22 @@ def test_ocr_preserves_filename(client):
     assert "scan.pdf" in response.headers.get("content-disposition", "")
 
 
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+@pytest.mark.parametrize("lost_from", [b"trailer", b"\nxref"])
+def test_ocr_reads_a_scan_that_lost_its_tail(client, lost_from):
+    """OCRmyPDF got the broken bytes and wrote an invalid file: a 500 for a scan
+    every other tool reads."""
+    scan = _scan(["Annual accounts approved"])
+    response = client.post(
+        "/ocr",
+        files={"file": ("scan.pdf", scan[: scan.rfind(lost_from)], "application/pdf")},
+        data={"options": json.dumps({"language": "english"})},
+    )
+    assert response.status_code == 200
+    with pymupdf.open(stream=response.content, filetype="pdf") as doc:
+        assert "Annual accounts" in doc[0].get_text()
+
+
 def test_ocr_rejects_missing_file(client):
     """OCR endpoint returns 422 when no file is provided."""
     response = client.post("/ocr")
@@ -151,6 +167,48 @@ def test_textless_scanned_form_uses_ocr_and_keeps_fields():
         assert doc.is_form_pdf
 
 
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+def test_ocr_keeps_a_scan_drawn_after_many_syntax_errors():
+    """OCRmyPDF rewrites the page with pikepdf's parser, which stopped at 15 errors: the
+    scan left the page behind a success status."""
+    with pymupdf.open(stream=_scan(["Annual accounts approved"], pages=2), filetype="pdf") as doc:
+        for page in doc:
+            xref = page.get_contents()[0]
+            doc.update_stream(xref, b") " * 40 + b"\n" + doc.xref_stream(xref))
+        source = doc.tobytes()
+    output = pdf_tools.ocr_pdf(source, "english")
+    with pymupdf.open(stream=output, filetype="pdf") as doc:
+        assert doc.page_count == 2
+        for page in doc:
+            assert "accounts" in page.get_text()
+            assert min(page.get_pixmap(dpi=50, colorspace=pymupdf.csGRAY).samples) < 128
+
+
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+@pytest.mark.parametrize("bad", [b"/x Tr", b"(3) Tr", b"Tr"])
+def test_ocr_reads_a_scan_with_a_bad_text_render_mode(bad):
+    """OCRmyPDF 17.15 stopped at a Tr without a number: a 500 for a page every viewer shows.
+    The text after it is drawn, even after a 3 Tr, and stays on the page."""
+    with pymupdf.open(stream=_scan(["Annual accounts approved"]), filetype="pdf") as doc:
+        xref = doc[0].get_contents()[0]
+        doc.update_stream(xref, doc.xref_stream(xref) + b"\nBT /helv 40 Tf 3 Tr " + bad
+                          + b" 1 0 0 1 60 60 Tm (HHHH) Tj ET\n")
+        doc[0].insert_font(fontname="helv")
+        source = doc.tobytes()
+
+    def ink(page):
+        gray = page.get_pixmap(clip=(50, page.rect.height - 110, 200, page.rect.height - 50),
+                               colorspace=pymupdf.csGRAY)
+        return sum(sample < 128 for sample in gray.samples)
+
+    with pymupdf.open(stream=source, filetype="pdf") as doc:
+        drawn = ink(doc[0])
+    assert drawn, "fixture must show the text"
+    with pymupdf.open(stream=pdf_tools.ocr_pdf(source, "english"), filetype="pdf") as doc:
+        assert "accounts" in doc[0].get_text()
+        assert ink(doc[0]) == drawn
+
+
 def _scan_with_second_page(kind: str) -> bytes:
     doc = pymupdf.open(stream=_scan(["Annual accounts approved"]), filetype="pdf")
     page = doc.new_page(width=595, height=842)
@@ -226,3 +284,30 @@ def test_ocr_refuses_page_with_no_recognised_text(client, monkeypatch):
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "ocr_no_text"
     assert "não encontrou texto para reconhecer" in response.json()["error"]["message"]
+
+
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+@pytest.mark.parametrize(("mode", "scaled"), [("L", True), ("RGB", True), ("1", False)])
+def test_ocr_reads_the_page_scaled_not_cut(tmp_path, monkeypatch, mode, scaled):
+    """OCRmyPDF cuts the pixel PDFium adds when it rounds a page up (A4 at 150 dpi: 1241
+    columns cut to 1240), and Tesseract misread accents it reads on the scaled page. Compares
+    the image it is given with the render; a 1-bit scan has no pixel to spare."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    picture = Image.new(mode, (1240, 1755), "white")
+    for y in (150, 900, 1600):
+        ImageDraw.Draw(picture).text((150, y), "Annual accounts", fill="black", font_size=60)
+    buf = io.BytesIO()
+    picture.save(buf, "PNG")
+    page.insert_image(page.rect, stream=buf.getvalue())
+    run = pdf_tools._run_command
+
+    def keep_work_folder(command, *, timeout, tmpdir):
+        return run([command[0], "-k", *command[1:]], timeout=timeout, tmpdir=str(tmp_path))
+
+    monkeypatch.setattr(pdf_tools, "_run_command", keep_work_folder)
+    pdf_tools.ocr_pdf(doc.tobytes(), "english")
+    (render,), (seen,) = (list(tmp_path.glob(f"**/000001_{n}.png")) for n in ("rasterize", "ocr"))
+    with Image.open(render) as a, Image.open(seen) as b:
+        assert a.size == b.size
+        assert (a.tobytes() != b.convert(a.mode).tobytes()) is scaled

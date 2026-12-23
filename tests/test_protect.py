@@ -174,3 +174,14 @@ def test_v2_protect_empty_password_names_the_missing_password(client):
     body = response.json()["error"]
     assert body["code"] == "invalid_password"
     assert body["message"] == "A palavra-passe é obrigatória."
+
+
+def test_a_nul_in_the_password_is_refused_not_a_500(client, sample_pdf):
+    """qpdf cut the password at the NUL: «a\\0b» protected the file with «a»."""
+    response = client.post(
+        "/v2/protect",
+        files={"file": ("a.pdf", sample_pdf, "application/pdf")},
+        data={"options": '{"userPassword": "a\\u0000b"}'},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_password"

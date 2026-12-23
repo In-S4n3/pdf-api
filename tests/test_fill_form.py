@@ -2,8 +2,11 @@
 
 import io
 import json
+from decimal import Decimal
 
+import pikepdf
 import pymupdf
+import pytest
 
 
 def _make_pdf_with_text_field(field_name: str, default_value: str = "") -> bytes:
@@ -242,3 +245,29 @@ def test_fill_nonexistent_field_skipped(client):
     assert response.status_code == 200
     text = _extract_text(response.content)
     assert "John Doe" in text
+
+
+@pytest.mark.parametrize("comb", [False, True])
+@pytest.mark.parametrize("limit", [-1, Decimal("-0.5")])
+@pytest.mark.parametrize("on_parent", [False, True])
+def test_fill_a_field_whose_max_length_is_negative(client, on_parent, limit, comb):
+    """pikepdf refuses such a field: a 500 for a form every viewer fills."""
+    with pikepdf.open(io.BytesIO(_make_pdf_with_text_field("Name"))) as pdf:
+        field = pdf.Root.AcroForm.Fields[0]
+        owner = field
+        if on_parent:
+            owner = pdf.make_indirect(pikepdf.Dictionary(Kids=pikepdf.Array([field])))
+            field.Parent = owner
+            pdf.Root.AcroForm.Fields = pikepdf.Array([owner])
+        owner.MaxLen = limit
+        if comb:
+            owner.Ff = 1 << 24
+        buf = io.BytesIO()
+        pdf.save(buf)
+    response = client.post(
+        "/fill-form",
+        files={"file": ("form.pdf", buf.getvalue(), "application/pdf")},
+        data={"options": json.dumps({"fields": {"Name": "John Doe"}})},
+    )
+    assert response.status_code == 200, response.content[:200]
+    assert "John Doe" in _extract_text(response.content)
