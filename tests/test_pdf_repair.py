@@ -1,10 +1,12 @@
 # tests/test_pdf_repair.py
 import io
+import re
 import time
 import zlib
 from pathlib import Path
 
 import pikepdf
+import pymupdf
 import pytest
 
 import app.services.pdf_tools as pdf_tools  # for monkeypatching repair timeouts
@@ -90,6 +92,55 @@ def test_an_unreadable_compressed_image_is_not_already_healthy():
     _, headers = repair_pdf(buf.getvalue())
     assert headers["X-Repair-Status"] == "reinterpreted-lossy"
     assert headers["X-Repair-Warnings"] == "true"
+
+
+def _page_with_image(data: bytes, image_filter) -> bytes:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page().obj
+    image = pdf.make_stream(b"")
+    image.write(data, filter=image_filter)
+    image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    image.Width = image.Height = 8
+    image.BitsPerComponent = 1
+    image.ColorSpace = pikepdf.Name.DeviceGray
+    page.Resources = pikepdf.Dictionary(
+        ExtGState=pikepdf.Dictionary(G=pdf.make_indirect(pikepdf.Dictionary(CA=1))),
+        XObject=pikepdf.Dictionary(Im=image))
+    page.Contents = pdf.make_stream(b"q 90 0 0 90 0 0 cm /Im Do Q")
+    buf = io.BytesIO()
+    pdf.save(buf, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_a_jbig2_image_needs_no_decoder(damaged):
+    """pikepdf 10.18 asks for jbig2dec when it decodes every stream; without it the worker
+    ended, and an intact scan was "unrecoverable"."""
+    content = _page_with_image(b"\x00" * 30, pikepdf.Name.JBIG2Decode)
+    if damaged:
+        content = content[: content.rfind(b"startxref")] + b"startxref\n7\n%%EOF\n"
+    out, headers = repair_pdf(content)
+    assert headers["X-Repair-Status"] == ("repaired" if damaged else "already-healthy")
+    with pikepdf.open(io.BytesIO(out)) as pdf:
+        assert pdf.pages[0].Resources.XObject.Im.read_raw_bytes() == b"\x00" * 30
+
+
+def test_a_bad_byte_in_the_resources_does_not_cost_the_page_its_image():
+    content = _page_with_image(b"\x00" * 8, None)
+    content, changed = re.subn(rb"(/G \d+) 0 R", b"\\1 \x1e R", content)
+    assert changed == 1
+    with pikepdf.open(io.BytesIO(repair_pdf(content)[0])) as pdf:
+        assert "/Im" in pdf.pages[0].Resources.XObject
+
+
+def test_blank_pages_out_of_a_file_that_declares_more_are_no_repair():
+    with pymupdf.open() as doc:
+        doc.new_page()
+        blank = doc.tobytes()
+    assert pdf_tools._repair_with_ghostscript(blank, 1)[1]["X-Repair-Pages"] == "1/1"
+    with pytest.raises(ApiError) as exc:
+        pdf_tools._repair_with_ghostscript(blank, 3)
+    assert exc.value.code == "unrecoverable_pdf"
 
 
 def test_decompression_bomb_is_contained(monkeypatch):

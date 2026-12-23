@@ -4024,9 +4024,10 @@ def _repair_with_ghostscript(content: bytes, baseline: int | None) -> tuple[byte
         k = len(reopened.pages)  # re-derived from the gs OUTPUT, not the input object
     finally:
         reopened.close()
-    if k == 0 or (not baseline and _all_pages_blank(out_bytes)):
+    if k == 0 or ((not baseline or k < baseline) and _all_pages_blank(out_bytes)):
         # gs "reinterprets" a header plus random bytes (no readable page at all)
-        # as one blank page; that is nothing recovered, not a repair to sell.
+        # as one blank page, also for a file that declares more; that is nothing
+        # recovered, not a repair to sell.
         # A file whose declared pages were blank to begin with stays a repair.
         raise ApiError(status_code=422, code="unrecoverable_pdf", message=_REPAIR_UNRECOVERABLE)
 

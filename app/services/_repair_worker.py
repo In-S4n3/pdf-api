@@ -20,6 +20,7 @@ import os
 import sys
 
 import pikepdf
+from pikepdf import jbig2
 
 # pdf_tools.PASSWORD_PROTECTED_MESSAGE, copied: this child imports pikepdf only
 # (it runs under a memory cap). test_encrypted_pdf_steers_to_unlock keeps them equal.
@@ -27,6 +28,20 @@ _PW_MESSAGE = (
     "Este PDF está protegido por palavra-passe. "
     "Desbloqueie-o primeiro com a ferramenta Desbloquear PDF."
 )
+
+
+class _UncheckedJbig2(jbig2.JBIG2DecoderInterface):
+    """Decoding every stream asks for jbig2dec, which the image does not have, and the error
+    ended this worker. The bytes only go to os.devnull: a JBIG2 image counts as sound."""
+
+    def check_available(self):
+        pass
+
+    def decode_jbig2(self, *_args):
+        return b""
+
+
+jbig2.set_decoder(_UncheckedJbig2())
 
 
 class _DiscardingParser(pikepdf.StreamParser):
