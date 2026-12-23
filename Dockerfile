@@ -1,8 +1,11 @@
 # Source: https://docs.astral.sh/uv/guides/integration/docker/
-FROM python:3.12-slim-bookworm
+# Pinned by digest (the multi-arch index): a rebuild gets the base the tests ran on. Security
+# fixes no longer arrive on their own: renew it with
+# docker buildx imagetools inspect python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
 # Install uv from official image (pinned; the digest is the multi-arch index)
-COPY --from=ghcr.io/astral-sh/uv:0.12.18@sha256:3adc3706091ce7c2fe595e669628caedd6d951551b92b258b7e7dbe06d9440bc /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /uvx /bin/
 
 ARG INSTALL_DEV=false
 
@@ -39,9 +42,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Fail the build if the installed Ghostscript is older than the bookworm-security floor that
-# fixes CVE-2024-29510 (deb12u4) and the pdfwrite CVE-2025-59798 (deb12u8). Do NOT gate on
-# `gs --version` — bookworm ships upstream 10.00.0 and backports fixes without bumping it.
-RUN dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ghostscript)" ge 10.0.0~dfsg-11+deb12u8 \
+# fixes the SAFER bypasses CVE-2026-125396 and CVE-2026-101258 (deb12u9). Do NOT gate on
+# `gs --version` — Debian backports fixes without bumping it.
+RUN dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ghostscript)" ge 10.0.0~dfsg-11+deb12u9 \
     || (echo "Ghostscript below the CVE-patched bookworm-security floor" && exit 1)
 
 # Set working directory
@@ -59,9 +62,9 @@ COPY pyproject.toml uv.lock ./
 
 # Install Python dependencies
 RUN if [ "$INSTALL_DEV" = "true" ]; then \
-        uv sync --frozen --no-install-project; \
+        uv sync --locked --no-install-project; \
     else \
-        uv sync --frozen --no-install-project --no-dev; \
+        uv sync --locked --no-install-project --no-dev; \
     fi
 
 # Copy application code
@@ -69,9 +72,9 @@ COPY . /app
 
 # Final sync (installs the project itself)
 RUN if [ "$INSTALL_DEV" = "true" ]; then \
-        uv sync --frozen; \
+        uv sync --locked; \
     else \
-        uv sync --frozen --no-dev; \
+        uv sync --locked --no-dev; \
     fi
 
 # Add venv to PATH
