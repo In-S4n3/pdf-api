@@ -3970,11 +3970,14 @@ def _run_guarded(
 
 
 def _all_pages_blank(pdf_bytes: bytes) -> bool:
-    """No text, image or drawing on any page."""
+    """No text, image or drawing on any page. The log adds inline images and shadings."""
     try:
         with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
             return not any(
-                page.get_text().strip() or page.get_images() or page.get_cdrawings()
+                page.get_text().strip()
+                or page.get_images()
+                or page.get_cdrawings()
+                or page.get_bboxlog()
                 for page in doc
             )
     except Exception:

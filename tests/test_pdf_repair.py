@@ -143,6 +143,24 @@ def test_blank_pages_out_of_a_file_that_declares_more_are_no_repair():
     assert exc.value.code == "unrecoverable_pdf"
 
 
+@pytest.mark.parametrize("content", [
+    b"q 90 0 0 90 0 0 cm BI /W 8 /H 8 /BPC 1 /CS /G ID \x00\x00\x00\x00\x00\x00\x00\x00 EI Q",
+    b"/S sh",
+])
+def test_an_inline_image_or_a_shading_is_no_blank_page(content):
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page().obj
+    page.Contents = pdf.make_stream(content)
+    page.Resources = pikepdf.Dictionary(Shading=pikepdf.Dictionary(S=pikepdf.Dictionary(
+        ShadingType=2, ColorSpace=pikepdf.Name.DeviceGray, Coords=[0, 0, 90, 90],
+        Extend=[True, True],
+        Function=pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0], C1=[0.5], N=1))))
+    buf = io.BytesIO()
+    pdf.save(buf)
+    _, headers = pdf_tools._repair_with_ghostscript(buf.getvalue(), 3)
+    assert headers["X-Repair-Pages"] == "1/3"
+
+
 def test_decompression_bomb_is_contained(monkeypatch):
     # The bomb decompresses to ~60MB. It is now expanded inside the Tier-1
     # subprocess worker, which is killed by REPAIR_WORKER_TIMEOUT (or, on Linux,

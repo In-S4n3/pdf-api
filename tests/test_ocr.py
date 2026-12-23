@@ -187,13 +187,26 @@ def test_ocr_keeps_a_scan_drawn_after_many_syntax_errors():
 @pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
 @pytest.mark.parametrize("bad", [b"/x Tr", b"(3) Tr", b"Tr"])
 def test_ocr_reads_a_scan_with_a_bad_text_render_mode(bad):
-    """OCRmyPDF 17.15 stopped at a Tr without a number: a 500 for a page every viewer shows."""
+    """OCRmyPDF 17.15 stopped at a Tr without a number: a 500 for a page every viewer shows.
+    The text after it is drawn, even after a 3 Tr, and stays on the page."""
     with pymupdf.open(stream=_scan(["Annual accounts approved"]), filetype="pdf") as doc:
         xref = doc[0].get_contents()[0]
-        doc.update_stream(xref, doc.xref_stream(xref) + b"\nBT " + bad + b" ET\n")
+        doc.update_stream(xref, doc.xref_stream(xref) + b"\nBT /helv 40 Tf 3 Tr " + bad
+                          + b" 1 0 0 1 60 60 Tm (HHHH) Tj ET\n")
+        doc[0].insert_font(fontname="helv")
         source = doc.tobytes()
+
+    def ink(page):
+        gray = page.get_pixmap(clip=(50, page.rect.height - 110, 200, page.rect.height - 50),
+                               colorspace=pymupdf.csGRAY)
+        return sum(sample < 128 for sample in gray.samples)
+
+    with pymupdf.open(stream=source, filetype="pdf") as doc:
+        drawn = ink(doc[0])
+    assert drawn, "fixture must show the text"
     with pymupdf.open(stream=pdf_tools.ocr_pdf(source, "english"), filetype="pdf") as doc:
         assert "accounts" in doc[0].get_text()
+        assert ink(doc[0]) == drawn
 
 
 def _scan_with_second_page(kind: str) -> bytes:

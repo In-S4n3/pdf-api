@@ -1,10 +1,11 @@
 """OCRmyPDF plugin (ocr_pdf): the image Tesseract reads is scaled to the page, not cut to it,
-and a text render mode that is not a number is dropped."""
+and a text render mode that is not a number is read as 0."""
 
 import math
 
 from ocrmypdf import _graft, hookimpl
 from ocrmypdf._pipeline import calculate_raster_dpi
+from pikepdf import ContentStreamInstruction
 from PIL import Image, ImageOps
 
 _parse = _graft.parse_content_stream
@@ -20,12 +21,16 @@ def _is_bad_render_mode(instruction) -> bool:
     return False
 
 
-def _parse_without_bad_render_modes(*args):
-    return [i for i in _parse(*args) if not _is_bad_render_mode(i)]
+def _parse_with_valid_render_modes(*args):
+    return [
+        ContentStreamInstruction([0], i.operator) if _is_bad_render_mode(i) else i
+        for i in _parse(*args)
+    ]
 
 
-# OCRmyPDF 17.15 ends with an error on such a Tr, which viewers ignore. Remove with 17.16.
-_graft.parse_content_stream = _parse_without_bad_render_modes
+# OCRmyPDF 17.15 ends with an error on such a Tr. MuPDF and PDFium draw the text after it,
+# also after a 3 Tr (invisible), so it must not count as invisible. Remove with 17.16.
+_graft.parse_content_stream = _parse_with_valid_render_modes
 
 
 @hookimpl(wrapper=True)
