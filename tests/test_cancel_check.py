@@ -23,10 +23,12 @@ from tests.test_audit_fixes import _scan
 
 # A stand-in for ocrmypdf: notes its temp dir, waits on a child of its own (as
 # ocrmypdf waits on tesseract), then writes a result with an invisible text layer.
+# Its settings are files beside it: a tool gets none of the service's environment.
 FAKE_OCRMYPDF = """#!/bin/sh
+MARK="$(dirname "$0")/.."
 echo $$ > "$MARK/leader"
 echo "$TMPDIR" > "$MARK/tmpdir"
-sleep "$FAKE_SECONDS" &
+sleep "$(cat "$MARK/seconds")" &
 echo $! > "$MARK/child"
 wait
 for last; do :; done
@@ -146,7 +148,6 @@ def fake_ocr(tmp_path, monkeypatch):
     fake.write_text(FAKE_OCRMYPDF)
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake.parent}:{os.environ['PATH']}")
-    monkeypatch.setenv("MARK", str(tmp_path))
     monkeypatch.setenv("API_KEY", KEY)
     return tmp_path
 
@@ -161,7 +162,7 @@ def _post_ocr(client, cancel_url: str, headers: dict[str, str] | None = None):
 
 @_needs_proc
 def test_cancel_kills_the_tool_and_removes_its_files(client, stub, fake_ocr, monkeypatch):
-    monkeypatch.setenv("FAKE_SECONDS", "60")
+    (fake_ocr / "seconds").write_text("60")
     monkeypatch.setattr(pdf_tools, "_cancel_check_allowed", lambda url: True, raising=False)
     with ThreadPoolExecutor(1) as pool:
         response = pool.submit(_post_ocr, client, stub.url)
@@ -200,7 +201,7 @@ def test_the_check_sends_the_key_the_caller_presented(
     monkeypatch.setenv("API_KEY_NEXT", "next-key")
     monkeypatch.setattr(pdf_tools, "_cancel_check_allowed", lambda url: True)
     monkeypatch.setattr(pdf_tools, "CANCEL_POLL_SECONDS", 0.2)
-    monkeypatch.setenv("FAKE_SECONDS", "30")
+    (fake_ocr / "seconds").write_text("30")
     stub.mode = "cancelled"
     assert _post_ocr(client, stub.url, headers).status_code == 499
     assert stub.keys == [sent]
@@ -217,7 +218,7 @@ def test_a_failing_cancel_check_never_stops_the_job(
     # A second check starts by ~1.9 s even when the first runs to its 1.5 s
     # deadline; the job lasts 5 s, so a loaded runner has 3 s of headroom.
     monkeypatch.setattr(pdf_tools, "CANCEL_POLL_SECONDS", 0.2)
-    monkeypatch.setenv("FAKE_SECONDS", "5")
+    (fake_ocr / "seconds").write_text("5")
     monkeypatch.setattr(pdf_tools, "_cancel_check_allowed", lambda url: True, raising=False)
     stub.mode = mode
     result = _post_ocr(client, stub.url)
@@ -229,7 +230,7 @@ def test_a_failing_cancel_check_never_stops_the_job(
 
 
 def test_a_cancel_url_off_the_allowlist_is_never_requested(client, stub, fake_ocr, monkeypatch):
-    monkeypatch.setenv("FAKE_SECONDS", "2.5")
+    (fake_ocr / "seconds").write_text("2.5")
     stub.mode = "cancelled"
     result = _post_ocr(client, stub.url)  # http://127.0.0.1: not https, not ours
     assert result.status_code == 200, result.text
@@ -247,7 +248,7 @@ def test_another_vercel_team_never_gets_a_request(client, fake_ocr, monkeypatch,
 
     monkeypatch.setattr(socket, "getaddrinfo", refuse)
     monkeypatch.setattr(pdf_tools, "CANCEL_POLL_SECONDS", 0.2)
-    monkeypatch.setenv("FAKE_SECONDS", "1")
+    (fake_ocr / "seconds").write_text("1")
     result = _post_ocr(client, f"https://{host}/api/cancel/job1")
     assert result.status_code == 200, result.text
     assert dialled == []
@@ -255,7 +256,7 @@ def test_another_vercel_team_never_gets_a_request(client, fake_ocr, monkeypatch,
 
 @_needs_proc
 def test_a_malformed_cancel_url_leaves_no_tool_running(client, fake_ocr, monkeypatch, caplog):
-    monkeypatch.setenv("FAKE_SECONDS", "3")
+    (fake_ocr / "seconds").write_text("3")
     try:
         result = _post_ocr(client, "https://[job-secret")
     except ValueError as exc:  # what used to escape after Popen, past the kill guard
@@ -283,7 +284,7 @@ def test_a_failure_after_spawn_still_kills_the_tool(client, stub, fake_ocr, monk
 
     monkeypatch.setattr(pdf_tools, "_cancel_check_allowed", lambda url: True, raising=False)
     monkeypatch.setattr(threading, "Thread", NoPoller)
-    monkeypatch.setenv("FAKE_SECONDS", "3")
+    (fake_ocr / "seconds").write_text("3")
     assert _post_ocr(client, stub.url).status_code == 500
     _wait(lambda: (fake_ocr / "child").exists(), 1)  # a surviving tool has written both by now
     # Killed at once, the tool may not have written its pids at all.
@@ -300,7 +301,7 @@ def test_a_trickling_cancel_check_leaves_no_thread_behind(client, stub, fake_ocr
     0.5 s held the poller and its socket ~10 s after the job had ended."""
     monkeypatch.setattr(pdf_tools, "_cancel_check_allowed", lambda url: True, raising=False)
     monkeypatch.setattr(pdf_tools, "CANCEL_POLL_SECONDS", 0.2)
-    monkeypatch.setenv("FAKE_SECONDS", "1.5")
+    (fake_ocr / "seconds").write_text("1.5")
     stub.mode = "trickle"
     result = _post_ocr(client, stub.url)
     assert result.status_code == 200, result.text
@@ -323,7 +324,7 @@ def test_a_hanging_resolver_never_delays_the_job(client, stub, fake_ocr, monkeyp
     monkeypatch.setattr(socket, "getaddrinfo", hang)
     monkeypatch.setattr(pdf_tools, "_cancel_check_allowed", lambda url: True, raising=False)
     monkeypatch.setattr(pdf_tools, "CANCEL_POLL_SECONDS", 0.2)
-    monkeypatch.setenv("FAKE_SECONDS", "1")
+    (fake_ocr / "seconds").write_text("1")
     sockets = _sockets()
     started = time.monotonic()
     try:
