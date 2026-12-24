@@ -11,10 +11,14 @@ dependencies = [
     # Not 1.28: its redaction leaves in the file the text shown by ' and " (PyMuPDF #5152,
     # tests/test_redact_scrub.py). Not 2.x: find_tables and hyphenated matches changed.
     "pymupdf>=1.27.2.3,<1.28",
-    # Both held exactly here: with pikepdf 10.18 and OCRmyPDF 17.15, some damaged or unusual
-    # files lose content that these keep. Lift the two together, in a change of their own,
-    # once pikepdf ships qpdf 12.4.4 or newer.
-    "pikepdf==10.5.1",
+    # qpdf 12.4.4 or newer, which pikepdf bundles since 10.19: 12.4.0 to 12.4.2 drop pictures
+    # and fonts from a dictionary with repeated keys.
+    "pikepdf>=10.19.0",
+    # Held on purpose, older than the pikepdf above. Newer ones write the text of slanted scans
+    # so that Poppler readers copy its lines out of order (from 17.14, OCRmyPDF #1812), misread
+    # more accents and lose content of damaged form XObjects (from 17.11). Before lifting it:
+    # #1812 closed; the text of straight and slanted scans compared in MuPDF, PDFium and
+    # Poppler; and _ocr_content.py, which replaces private functions, checked against it.
     "ocrmypdf==17.4.1",
     "regex>=2026.12.19",
     "pdf2docx==0.5.13",

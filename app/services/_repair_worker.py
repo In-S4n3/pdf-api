@@ -20,6 +20,8 @@ import sys
 
 import pikepdf
 
+from app.services._qpdf_limits import check_pdf_syntax, open_pdf
+
 # pdf_tools.PASSWORD_PROTECTED_MESSAGE, copied: this child imports pikepdf only
 # (it runs under a memory cap). test_encrypted_pdf_steers_to_unlock keeps them equal.
 _PW_MESSAGE = (
@@ -29,15 +31,14 @@ _PW_MESSAGE = (
 
 
 def _has_syntax_issues(content: bytes) -> bool:
-    """True if the INPUT already has detectable syntax problems (drives already-healthy)."""
+    """True if the file has detectable syntax problems."""
     try:
-        pdf = pikepdf.open(io.BytesIO(content))
+        # open_pdf mends a damaged xref over a deep page tree without a warning; this raises
+        pikepdf.open(io.BytesIO(content), inherit_page_attributes=False).close()
+        with open_pdf(content) as pdf:
+            return bool(check_pdf_syntax(pdf))
     except pikepdf.PdfError:
         return True
-    try:
-        return len(pdf.check_pdf_syntax()) > 0
-    finally:
-        pdf.close()
 
 
 # qpdf warnings that mean content was lost, not just the xref rebuilt: an
@@ -72,7 +73,7 @@ def _classify(content: bytes) -> tuple[dict, bytes | None]:
     """Run Tier-1 repair + verdict. Returns (meta_dict, output_bytes_or_None)."""
     declared, mupdf_pages = _mupdf_pages(content)
     try:
-        pdf = pikepdf.open(io.BytesIO(content))
+        pdf = open_pdf(content)
     except pikepdf.PasswordError:  # SIBLING of PdfError — own handler, FIRST
         return {"outcome": "error", "status": 400, "code": "password_protected_pdf",
                 "message": _PW_MESSAGE}, None
@@ -113,12 +114,12 @@ def _classify(content: bytes) -> tuple[dict, bytes | None]:
     input_dirty = _has_syntax_issues(content)
     reopened = pikepdf.open(io.BytesIO(out_bytes))
     try:
-        output_dirty = len(reopened.check_pdf_syntax()) > 0
         n = len(reopened.pages)
     finally:
         reopened.close()
 
-    if output_dirty or n == 0:  # residual damage save() couldn't fix -> deeper repair
+    # residual damage save() couldn't fix -> deeper repair
+    if n == 0 or _has_syntax_issues(out_bytes):
         return {"outcome": "escalate", "baseline": m}, None
 
     if n < m:

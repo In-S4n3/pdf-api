@@ -2,8 +2,14 @@
 
 import io
 import json
+from decimal import Decimal
 
+import pikepdf
 import pymupdf
+import pytest
+from pikepdf import Array, Dictionary, Name, String
+
+from app.services.pdf_tools import fill_form_pdf
 
 
 def _make_pdf_with_text_field(field_name: str, default_value: str = "") -> bytes:
@@ -242,3 +248,112 @@ def test_fill_nonexistent_field_skipped(client):
     assert response.status_code == 200
     text = _extract_text(response.content)
     assert "John Doe" in text
+
+
+@pytest.mark.parametrize("comb", [False, True])
+@pytest.mark.parametrize("limit", [-1, Decimal("-0.5")])
+@pytest.mark.parametrize("on_parent", [False, True])
+def test_fill_a_field_whose_max_length_is_negative(client, on_parent, limit, comb):
+    """pikepdf refuses such a field: a 500 for a form every viewer fills."""
+    with pikepdf.open(io.BytesIO(_make_pdf_with_text_field("Name"))) as pdf:
+        field = pdf.Root.AcroForm.Fields[0]
+        owner = field
+        if on_parent:
+            owner = pdf.make_indirect(pikepdf.Dictionary(Kids=pikepdf.Array([field])))
+            field.Parent = owner
+            pdf.Root.AcroForm.Fields = pikepdf.Array([owner])
+        owner.MaxLen = limit
+        if comb:
+            owner.Ff = 1 << 24
+        buf = io.BytesIO()
+        pdf.save(buf)
+    response = client.post(
+        "/fill-form",
+        files={"file": ("form.pdf", buf.getvalue(), "application/pdf")},
+        data={"options": json.dumps({"fields": {"Name": "John Doe"}})},
+    )
+    assert response.status_code == 200, response.content[:200]
+    assert "John Doe" in _extract_text(response.content)
+
+
+def _text_field_pdf(*, parents=(), height=20, **keys) -> bytes:
+    """One text field, its font without /Widths as forms often have it. `parents` name
+    the field's ancestors, which do not list it: only /Fields does."""
+    font = {"Type": Name.Font, "Subtype": Name.Type1, "BaseFont": Name.Helvetica}
+    font["Encoding"] = Name.WinAnsiEncoding
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(300, 200))
+        above = {}
+        for name in parents:
+            above = {"Parent": pdf.make_indirect(Dictionary(T=String(name), **above))}
+        field = pdf.make_indirect(
+            Dictionary(
+                Type=Name.Annot,
+                Subtype=Name.Widget,
+                Rect=Array([20, 20, 200, 20 + height]),
+                FT=Name.Tx,
+                T=String("campo"),
+                P=page.obj,
+                **above,
+                **keys,
+            )
+        )
+        page.Annots = Array([field])
+        pdf.Root.AcroForm = Dictionary(
+            Fields=Array([field]),
+            DA=String("/Helv 12 Tf 0 g"),
+            DR=Dictionary(Font=Dictionary(Helv=pdf.make_indirect(Dictionary(**font)))),
+        )
+        buf = io.BytesIO()
+        pdf.save(buf)
+        return buf.getvalue()
+
+
+@pytest.mark.parametrize("parents", [("a",), ("a", "b"), ("a", "b", "c")])
+def test_a_field_its_parent_does_not_list_keeps_its_full_name(parents):
+    name = ".".join([*parents, "campo"])
+    source = _text_field_pdf(parents=parents)
+    out = fill_form_pdf(source, {name: "Ana"}, strict_unknown_fields=True)
+    with pymupdf.open(stream=out) as doc:
+        assert doc[0].get_text().split() == ["Ana"]
+
+
+def test_a_long_text_in_a_multiline_field_wraps_inside_the_box():
+    text = "uma frase comprida que tem de mudar de linha dentro da caixa do campo"
+    out = fill_form_pdf(
+        _text_field_pdf(height=80, Ff=1 << 12), {"campo": text}, strict_unknown_fields=True
+    )
+    with pymupdf.open(stream=out) as doc:
+        assert doc[0].get_text().split() == text.split()
+        assert max(word[2] for word in doc[0].get_text("words")) <= 200
+
+
+@pytest.mark.parametrize("end_of_line", ["\r\n", "\r"])
+def test_a_line_end_in_a_single_line_field_does_not_join_the_words(end_of_line):
+    out = fill_form_pdf(
+        _text_field_pdf(), {"campo": f"Rua{end_of_line}Nova"}, strict_unknown_fields=True
+    )
+    with pymupdf.open(stream=out) as doc:
+        assert doc[0].get_text().split() == ["Rua", "Nova"]
+
+
+def test_a_comb_field_with_two_widgets_and_no_max_length_is_filled_in_both():
+    """pikepdf cannot lay out a comb without /MaxLen: a 500. The viewer reads the flag."""
+    comb = 1 << 24
+    with pikepdf.open(io.BytesIO(_text_field_pdf(Ff=comb))) as pdf:
+        page, first = pdf.pages[0].obj, pdf.Root.AcroForm.Fields[0]
+        second = pdf.make_indirect(Dictionary(first))
+        second.Rect = Array([20, 100, 200, 120])
+        field = pdf.make_indirect(
+            Dictionary(FT=Name.Tx, T=String("codigo"), Ff=comb, Kids=Array([first, second]))
+        )
+        for widget in (first, second):
+            del widget["/T"], widget["/FT"], widget["/Ff"]
+            widget.Parent = field
+        page.Annots = Array([first, second])
+        pdf.Root.AcroForm.Fields = Array([field])
+        buf = io.BytesIO()
+        pdf.save(buf)
+    out = fill_form_pdf(buf.getvalue(), {"codigo": "ABC"}, strict_unknown_fields=True)
+    with pymupdf.open(stream=out) as doc:
+        assert "".join(doc[0].get_text().split()) == "ABCABC"

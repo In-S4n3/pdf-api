@@ -4,8 +4,10 @@ import io
 import json
 import shutil
 
+import pikepdf
 import pymupdf
 import pytest
+from pikepdf import Array, Dictionary, Name, String
 from PIL import Image, ImageDraw
 
 from app.services import pdf_tools
@@ -65,6 +67,22 @@ def test_ocr_preserves_filename(client):
     )
     assert response.status_code == 200
     assert "scan.pdf" in response.headers.get("content-disposition", "")
+
+
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+@pytest.mark.parametrize("lost_from", [b"trailer", b"\nxref"])
+def test_ocr_reads_a_scan_that_lost_its_tail(client, lost_from):
+    """OCRmyPDF got the broken bytes and wrote an invalid file: a 500 for a scan
+    every other tool reads."""
+    scan = _scan(["Annual accounts approved"])
+    response = client.post(
+        "/ocr",
+        files={"file": ("scan.pdf", scan[: scan.rfind(lost_from)], "application/pdf")},
+        data={"options": json.dumps({"language": "english"})},
+    )
+    assert response.status_code == 200
+    with pymupdf.open(stream=response.content, filetype="pdf") as doc:
+        assert "Annual accounts" in doc[0].get_text()
 
 
 def test_ocr_rejects_missing_file(client):
@@ -149,6 +167,73 @@ def test_textless_scanned_form_uses_ocr_and_keeps_fields():
     with pymupdf.open(stream=result, filetype="pdf") as doc:
         assert "approved" in doc[0].get_text().lower()
         assert doc.is_form_pdf
+
+
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+def test_ocr_keeps_a_scan_drawn_after_many_syntax_errors():
+    """OCRmyPDF rewrites the page with pikepdf's parser, which stopped at 15 errors: the
+    scan left the page behind a success status."""
+    with pymupdf.open(stream=_scan(["Annual accounts approved"], pages=2), filetype="pdf") as doc:
+        for page in doc:
+            xref = page.get_contents()[0]
+            doc.update_stream(xref, b") " * 40 + b"\n" + doc.xref_stream(xref))
+        source = doc.tobytes()
+    output = pdf_tools.ocr_pdf(source, "english")
+    with pymupdf.open(stream=output, filetype="pdf") as doc:
+        assert doc.page_count == 2
+        for page in doc:
+            assert "accounts" in page.get_text()
+            assert min(page.get_pixmap(dpi=50, colorspace=pymupdf.csGRAY).samples) < 128
+
+
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+@pytest.mark.parametrize("bad", [b"/x Tr", b"(3) Tr", b"Tr"])
+def test_ocr_reads_a_scan_with_a_bad_text_render_mode(bad):
+    """OCRmyPDF stopped at a bare Tr: a 500 for a page every viewer shows.
+    The text after it is drawn, even after a 3 Tr, and stays on the page."""
+    with pymupdf.open(stream=_scan(["Annual accounts approved"]), filetype="pdf") as doc:
+        xref = doc[0].get_contents()[0]
+        doc.update_stream(xref, doc.xref_stream(xref) + b"\nBT /helv 40 Tf 3 Tr " + bad
+                          + b" 1 0 0 1 60 60 Tm (HHHH) Tj ET\n")
+        doc[0].insert_font(fontname="helv")
+        source = doc.tobytes()
+
+    def ink(page):
+        gray = page.get_pixmap(clip=(50, page.rect.height - 110, 200, page.rect.height - 50),
+                               colorspace=pymupdf.csGRAY)
+        return sum(sample < 128 for sample in gray.samples)
+
+    with pymupdf.open(stream=source, filetype="pdf") as doc:
+        drawn = ink(doc[0])
+    assert drawn, "fixture must show the text"
+    with pymupdf.open(stream=pdf_tools.ocr_pdf(source, "english"), filetype="pdf") as doc:
+        assert "accounts" in doc[0].get_text()
+        assert ink(doc[0]) == drawn
+
+
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+@pytest.mark.parametrize("kind", ["bookmarks", "labels", "field"])
+def test_ocr_accepts_a_scan_with_an_odd_outline_label_or_field(kind):
+    """pikepdf 10.18's check_pdf_syntax also reports these: OCRmyPDF called the file it had
+    just written invalid, a 500 for a scan every viewer shows."""
+    with pikepdf.open(io.BytesIO(_scan(["Annual accounts approved"]))) as pdf:
+        if kind == "bookmarks":  # two that follow each other for ever
+            one, two = (pdf.make_indirect(Dictionary(Title=String(t))) for t in "ab")
+            one.Next, two.Next = two, one
+            pdf.Root.Outlines = pdf.make_indirect(Dictionary(First=one, Last=two, Count=2))
+            one.Parent = two.Parent = pdf.Root.Outlines
+        elif kind == "labels":
+            pdf.Root.PageLabels = Dictionary(Nums=Array([String("x"), Dictionary(S=Name.D)]))
+        else:  # on the page, not in /Fields
+            pdf.pages[0].obj.Annots = Array([pdf.make_indirect(Dictionary(
+                Type=Name.Annot, Subtype=Name.Widget, FT=Name.Tx, T=String("Nome"),
+                Rect=Array([10, 10, 90, 30])))])
+            pdf.Root.AcroForm = Dictionary(Fields=Array([]))
+        buf = io.BytesIO()
+        pdf.save(buf)
+    output = pdf_tools.ocr_pdf(buf.getvalue(), "english")
+    with pymupdf.open(stream=output, filetype="pdf") as doc:
+        assert "accounts" in doc[0].get_text()
 
 
 def _scan_with_second_page(kind: str) -> bytes:
