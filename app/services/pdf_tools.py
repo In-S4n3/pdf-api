@@ -38,6 +38,7 @@ import regex
 
 from app.api_errors import ApiError
 from app.config import get_settings
+from app.services._office_sandbox import PASSED_ON
 
 logger = logging.getLogger(__name__)
 
@@ -1269,6 +1270,9 @@ def _spawn(
 ) -> subprocess.CompletedProcess:
     """Run a tool in its own process group with TMPDIR inside the request's dir.
 
+    It gets the few variables a tool needs (HOME for fontconfig's cache), not the
+    service's own: those hold the API key, and the tool reads a stranger's file.
+
     Raises subprocess.TimeoutExpired or, once the caller cancels, ApiError 499
     (both after killing the whole group), and FileNotFoundError; the caller's
     TemporaryDirectory then removes whatever the
@@ -1280,12 +1284,13 @@ def _spawn(
         logger.warning("X-Cancel-Check ignored: not an allowed https host")
         cancel_url = None
     done = threading.Event()
+    env = {name: os.environ[name] for name in (*PASSED_ON, "HOME") if name in os.environ}
     proc = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
-        env={**os.environ, "TMPDIR": tmpdir},
+        env={**env, "TMPDIR": tmpdir},
         **({"text": True, "encoding": "utf-8", "errors": "replace"} if text else {}),
     )
     try:

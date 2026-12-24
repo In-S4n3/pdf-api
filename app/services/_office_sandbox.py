@@ -41,7 +41,7 @@ _READABLE = (
 _SYSCALLS = {"x86_64": (0xC000003E, 41, 317), "aarch64": (0xC00000B7, 198, 277)}
 _IO_URING_SETUP = 425  # it opens sockets without the socket call
 _X32 = 0x40000000  # x86_64's second table of syscall numbers
-_PASSED_ON = ("PATH", "LANG", "LC_ALL", "TMPDIR")
+PASSED_ON = ("PATH", "LANG", "LC_ALL", "TMPDIR")  # pdf_tools._spawn uses it too
 
 _libc = ctypes.CDLL(None, use_errno=True)
 
@@ -123,7 +123,7 @@ def main() -> None:
     except (AttributeError, KeyError, OSError) as exc:  # not Linux, unknown machine, refused
         print(f"office sandbox unavailable: {exc!r}", file=sys.stderr)
         sys.exit(os.EX_UNAVAILABLE)
-    kept = {name: os.environ[name] for name in _PASSED_ON if name in os.environ}
+    kept = {name: os.environ[name] for name in PASSED_ON if name in os.environ}
     os.execve(program, command, {**kept, "HOME": folder})
 
 
