@@ -52,6 +52,14 @@ V1, `/v2/echo` and `/v2/fill-form` stay mounted on purpose (decision of
 2026-09-23): TudoPDF calls none of them, but the deploy smoke test posts to
 `/v2/echo` to prove the API key fails closed.
 
+## Changing the API key
+
+`API_KEY` is the key callers send. `API_KEY_NEXT` is optional: while it is set,
+both keys are accepted, so the service and its caller need not switch at the same
+instant. Set it to the new key, move the caller to the new key, then set `API_KEY`
+to the new key and remove `API_KEY_NEXT`. A blank value counts as unset, and
+without `API_KEY` the service stays closed whatever `API_KEY_NEXT` holds.
+
 ## Limits a caller should know
 
 - Uploads up to 20 MiB; an oversized `Content-Length` or a missing/wrong key is

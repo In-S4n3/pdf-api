@@ -21,6 +21,7 @@ def development_auth_defaults(monkeypatch):
     """Tests opt into the local-dev auth posture unless a case overrides it."""
     monkeypatch.setenv("ENVIRONMENT", "development")
     monkeypatch.delenv("API_KEY", raising=False)
+    monkeypatch.delenv("API_KEY_NEXT", raising=False)
     monkeypatch.delenv("STRICT_API_KEY", raising=False)
 
 

@@ -151,11 +151,11 @@ def fake_ocr(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _post_ocr(client, cancel_url: str):
+def _post_ocr(client, cancel_url: str, headers: dict[str, str] | None = None):
     return client.post(
         "/v2/ocr",
         files={"file": ("a.pdf", _scan(["Annual accounts approved"]), "application/pdf")},
-        headers={"X-API-Key": KEY, "X-Cancel-Check": cancel_url},
+        headers={**(headers or {"X-API-Key": KEY}), "X-Cancel-Check": cancel_url},
     )
 
 
@@ -182,6 +182,28 @@ def test_cancel_kills_the_tool_and_removes_its_files(client, stub, fake_ocr, mon
     assert _wait(lambda: not _alive(leader) and not _alive(child) and not workdir.exists(), 3), (
         f"leader {_alive(leader)}, child {_alive(child)}, temp dir {workdir.exists()}"
     )
+
+
+@pytest.mark.parametrize(
+    ("headers", "sent"),
+    [
+        ({"X-API-Key": KEY}, KEY),
+        ({"X-API-Key": "next-key"}, "next-key"),
+        ({"Authorization": "Bearer next-key"}, "next-key"),
+    ],
+)
+def test_the_check_sends_the_key_the_caller_presented(
+    client, stub, fake_ocr, monkeypatch, headers, sent
+):
+    """During a rotation it is the one TudoPDF knows, so «Cancelar» keeps working,
+    and holding one key never gets a caller the other."""
+    monkeypatch.setenv("API_KEY_NEXT", "next-key")
+    monkeypatch.setattr(pdf_tools, "_cancel_check_allowed", lambda url: True)
+    monkeypatch.setattr(pdf_tools, "CANCEL_POLL_SECONDS", 0.2)
+    monkeypatch.setenv("FAKE_SECONDS", "30")
+    stub.mode = "cancelled"
+    assert _post_ocr(client, stub.url, headers).status_code == 499
+    assert stub.keys == [sent]
 
 
 @pytest.mark.parametrize("mode", ["error", "slow", "bad_json", "reflect"])
@@ -376,7 +398,7 @@ def test_a_failed_check_logs_only_the_error_type(monkeypatch, caplog):
     monkeypatch.setattr(pdf_tools, "CANCEL_POLL_SECONDS", 0.05)
     done = threading.Event()
     poller = threading.Thread(
-        target=pdf_tools._poll_cancel, args=("http://127.0.0.1:9/x", threading.Event(), done)
+        target=pdf_tools._poll_cancel, args=("http://127.0.0.1:9/x", KEY, threading.Event(), done)
     )
     poller.start()
     _wait(lambda: "cancel check" in caplog.text, 2)
@@ -389,12 +411,11 @@ def test_a_failed_check_logs_only_the_error_type(monkeypatch, caplog):
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 def test_a_redirect_never_reaches_its_target(stub, target, monkeypatch, status):
     """Following it would carry X-API-Key to a host the allowlist never saw."""
-    monkeypatch.setenv("API_KEY", KEY)
     monkeypatch.setattr(pdf_tools, "CANCEL_POLL_SECONDS", 0.1)
     stub.mode, stub.location = str(status), target.url
     target.mode = "cancelled"
     gone, done = threading.Event(), threading.Event()
-    poller = threading.Thread(target=pdf_tools._poll_cancel, args=(stub.url, gone, done))
+    poller = threading.Thread(target=pdf_tools._poll_cancel, args=(stub.url, KEY, gone, done))
     poller.start()
     try:
         assert _wait(lambda: len(stub.keys) >= 2, 5)

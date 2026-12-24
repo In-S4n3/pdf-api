@@ -20,7 +20,7 @@ from app.auth import check_api_key
 from app.config import DEBUG, get_settings
 from app.http_utils import upload_too_large_message
 from app.router import router
-from app.services.pdf_tools import CALLER_GONE, CANCEL_CHECK_URL
+from app.services.pdf_tools import CALLER_GONE, CALLER_KEY, CANCEL_CHECK_URL
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +120,7 @@ async def request_id_middleware(request: Request, call_next):
     CANCEL_CHECK_URL.set(
         request.headers.get("X-Cancel-Check") if request.method == "POST" else None
     )
+    CALLER_KEY.set(_presented_api_key(request) or "")
     CALLER_GONE.set(threading.Event())
     try:
         response = await _reject_before_body(request) or await call_next(request)
