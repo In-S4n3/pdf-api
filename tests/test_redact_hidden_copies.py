@@ -15,7 +15,7 @@ import pytest
 from pikepdf import Array, Dictionary, Name, String
 
 from app.api_errors import ApiError
-from app.services.pdf_tools import _extract_matches, redact_pdf
+from app.services.pdf_tools import _extract_matches, _holds_inline_image, redact_pdf
 from tests.test_redact_scrub import _copies_left
 
 SECRET = "ana@example.com"
@@ -501,6 +501,43 @@ def test_marked_content_pikepdf_cannot_read_is_refused_not_a_500():
     with pytest.raises(ApiError) as refused:
         redact_pdf(_bytes(_pdf(bad + OTHER)), strategy="email")
     assert (refused.value.status_code, refused.value.code) == (422, "content_unreadable")
+
+
+BAD_TOKENS = b") " * 40 + b"\n"  # each one a syntax error; pikepdf's default limit is 15
+DESCRIBED = b"/Figure <</MCID 0 /Alt (Mail ana@example.com)>> BDC\n" + SHOWN + b"EMC\n"
+
+
+@pytest.mark.parametrize("content", [
+    BAD_TOKENS + DESCRIBED + OTHER,  # the description stayed in the file
+    DESCRIBED + BAD_TOKENS + OTHER,  # the rewritten page lost its later text
+], ids=["copy-after-errors", "text-after-errors"])
+def test_a_page_with_many_syntax_errors_is_read_to_its_end(content):
+    """pikepdf 10.14 stopped at 15 errors with only a warning."""
+    output = _redacted(_pdf(content))
+    assert not _copies_left(output, SECRET)
+    assert "Unrelated line" in _drawn_text(output)
+
+
+def test_a_page_does_not_leave_its_warnings_to_the_next(monkeypatch):
+    left, save = [], pikepdf.Pdf.save
+
+    def spy(pdf, *args, **kwargs):
+        left.append(len(pdf.get_warnings()))
+        return save(pdf, *args, **kwargs)
+
+    source = _pdf(BAD_TOKENS + DESCRIBED, pages=3)
+    monkeypatch.setattr(pikepdf.Pdf, "save", spy)
+    _redacted(source)
+    assert left[-1] == 0
+
+
+def test_an_inline_image_after_many_syntax_errors_is_seen():
+    pdf = _pdf(b"/Fx Do\n")
+    form = pdf.make_stream(BAD_TOKENS + b"BI /W 4 /H 1 /BPC 8 /CS /G ID \x00\x80\xc0\xff EI\n")
+    form.Type, form.Subtype, form.BBox = Name.XObject, Name.Form, Array([0, 0, 400, 100])
+    pdf.pages[0].obj.Resources.XObject = Dictionary(Fx=form)
+    with pymupdf.open(stream=_bytes(pdf), filetype="pdf") as doc:
+        assert _holds_inline_image(doc, doc[0].get_xobjects()[0][0])
 
 
 def _with_form(content: bytes) -> bytes:
