@@ -2644,6 +2644,8 @@ def _keep_parent_names(pdf) -> None:
             parent = field.get("/Parent") if isinstance(field, pikepdf.Dictionary) else None
             if not isinstance(parent, pikepdf.Dictionary) or not parent.is_indirect:
                 break
+            if parent.get("/Type") in ("/Page", "/Pages", "/Catalog"):  # no field: it has no name
+                break
             kids = parent.get("/Kids")
             kids = list(kids) if isinstance(kids, pikepdf.Array) else []
             if field.objgen not in [kid.objgen for kid in kids]:
@@ -2654,13 +2656,16 @@ def _keep_parent_names(pdf) -> None:
 
 def _give_font_widths(pdf, field) -> None:
     """Forms name the standard fonts without /Widths. pikepdf reads those as 0, never breaks
-    a line, and the text runs out of the box. A font that is not a standard one raises."""
+    a line, and the text runs out of the box. One with a /FontDescriptor is no such font, and
+    stays as it is; any other that is not a standard one raises."""
     import pikepdf
 
     fonts = pdf.Root.AcroForm.get("/DR", {}).get("/Font", {})
     used = bytes(field.default_appearance).split()
     for name, font in fonts.items():
-        if name.encode() not in used or "/Widths" in font or font.get("/Subtype") != "/Type1":
+        if name.encode() not in used or font.get("/Subtype") != "/Type1":
+            continue
+        if "/Widths" in font or "/FontDescriptor" in font:
             continue
         metrics = pymupdf.Font(str(font.BaseFont).lstrip("/"))
         text = bytes(range(32, 256)).decode("cp1252", "replace")
@@ -2688,15 +2693,17 @@ def _set_field_value(pdf, field: Any, value: Any) -> None:
     elif isinstance(field, RadioButtonGroup):
         str_value = str(value)
         for opt in field.options:
-            if str(opt.on_value) == str_value or str(opt.on_value) == f"/{str_value}":
+            on_value = next((state for state in opt.states if state != "/Off"), None)
+            if str(on_value) in (str_value, f"/{str_value}"):
                 opt.select()
                 return
         field.value = pikepdf.Name(f"/{str_value}")
     elif isinstance(field, TextField):
-        # A negative /MaxLen limits nothing, and pikepdf refuses to fill the field.
+        # A /MaxLen of true or below 0 limits nothing, and pikepdf refuses to fill the field.
         node = field.obj
         for _ in range(100):  # a field takes it from its /Parent too; a cycle ends
-            if isinstance(limit := node.get("/MaxLen"), (int, Decimal)) and limit < 0:
+            limit = node.get("/MaxLen")
+            if isinstance(limit, bool) or (isinstance(limit, (int, Decimal)) and limit < 0):
                 del node["/MaxLen"]
             if not isinstance(node := node.get("/Parent"), pikepdf.Dictionary):
                 break

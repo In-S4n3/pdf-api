@@ -8,8 +8,9 @@ import pikepdf
 import pymupdf
 import pytest
 from pikepdf import Array, Dictionary, Name, String
+from pikepdf.form import ExtendedAppearanceStreamGenerator, Form
 
-from app.services.pdf_tools import fill_form_pdf
+from app.services.pdf_tools import _set_field_value, fill_form_pdf
 
 
 def _make_pdf_with_text_field(field_name: str, default_value: str = "") -> bytes:
@@ -251,7 +252,7 @@ def test_fill_nonexistent_field_skipped(client):
 
 
 @pytest.mark.parametrize("comb", [False, True])
-@pytest.mark.parametrize("limit", [-1, Decimal("-0.5")])
+@pytest.mark.parametrize("limit", [-1, Decimal("-0.5"), True])
 @pytest.mark.parametrize("on_parent", [False, True])
 def test_fill_a_field_whose_max_length_is_negative(client, on_parent, limit, comb):
     """pikepdf refuses such a field: a 500 for a form every viewer fills."""
@@ -357,3 +358,69 @@ def test_a_comb_field_with_two_widgets_and_no_max_length_is_filled_in_both():
     out = fill_form_pdf(buf.getvalue(), {"codigo": "ABC"}, strict_unknown_fields=True)
     with pymupdf.open(stream=out) as doc:
         assert "".join(doc[0].get_text().split()) == "ABCABC"
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_filling_a_comb_field_leaves_its_flags_as_they_were(inherited):
+    comb = 1 << 24
+    with pikepdf.open(io.BytesIO(_text_field_pdf(Ff=comb))) as pdf:
+        field = pdf.Root.AcroForm.Fields[0]
+        if inherited:
+            del field.Ff
+            group = pdf.make_indirect(Dictionary(T=String("g"), Ff=comb, Kids=Array([field])))
+            field.Parent = group
+            pdf.Root.AcroForm.Fields = Array([group])
+        (filled,) = Form(pdf, generate_appearances=ExtendedAppearanceStreamGenerator)
+        _set_field_value(pdf, filled, "ABC")
+        assert field.V == "ABC"
+        assert field.get("/Ff") == (None if inherited else comb)
+
+
+def test_a_field_whose_parent_is_the_page_leaves_the_page_a_page():
+    with pikepdf.open(io.BytesIO(_text_field_pdf())) as pdf:
+        pdf.Root.AcroForm.Fields[0].Parent = pdf.pages[0].obj
+        buf = io.BytesIO()
+        pdf.save(buf)
+    out = fill_form_pdf(buf.getvalue(), {"campo": "Ana"}, strict_unknown_fields=True)
+    with pymupdf.open(stream=out) as doc:
+        assert [page.get_text().split() for page in doc] == [["Ana"]]
+    with pikepdf.open(io.BytesIO(out)) as pdf:
+        assert "/Kids" not in pdf.Root.Pages.Kids[0]
+
+
+def test_a_radio_button_with_no_on_state_does_not_stop_the_others():
+    with pikepdf.open(io.BytesIO(_text_field_pdf())) as pdf:
+        page = pdf.pages[0].obj
+        group = pdf.make_indirect(
+            Dictionary(FT=Name.Btn, Ff=1 << 15, T=String("opcao"), Kids=Array([]))
+        )
+        for x, states in ((20, ["/Off"]), (60, ["/Off", "/b"])):
+            drawn = {s: b"0 0 18 18 re f" if s == "/b" else b"" for s in states}
+            looks = Dictionary({
+                s: pdf.make_stream(d, Type=Name.XObject, Subtype=Name.Form,
+                                   BBox=Array([0, 0, 18, 18]))
+                for s, d in drawn.items()
+            })
+            group.Kids.append(pdf.make_indirect(Dictionary(
+                Type=Name.Annot, Subtype=Name.Widget, Rect=Array([x, 100, x + 18, 118]),
+                Parent=group, AS=Name.Off, AP=Dictionary(N=looks))))
+        page.Annots, pdf.Root.AcroForm.Fields = Array(list(group.Kids)), Array([group])
+        buf = io.BytesIO()
+        pdf.save(buf)
+    out = fill_form_pdf(buf.getvalue(), {"opcao": "b"}, strict_unknown_fields=True)
+    with pymupdf.open(stream=out) as doc:
+        assert doc[0].get_pixmap(colorspace=pymupdf.csGRAY).pixel(69, 91)[0] < 128
+
+
+def test_a_multiline_field_in_a_font_that_is_not_a_standard_one_is_filled():
+    with pikepdf.open(io.BytesIO(_text_field_pdf(height=80, Ff=1 << 12))) as pdf:
+        font = pdf.Root.AcroForm.DR.Font.Helv
+        font.BaseFont = Name.ArialMT
+        font.FontDescriptor = pdf.make_indirect(
+            Dictionary(Type=Name.FontDescriptor, FontName=Name.ArialMT, Flags=32)
+        )
+        buf = io.BytesIO()
+        pdf.save(buf)
+    out = fill_form_pdf(buf.getvalue(), {"campo": "Ana e Rui"}, strict_unknown_fields=True)
+    with pymupdf.open(stream=out) as doc:
+        assert doc[0].get_text().split() == ["Ana", "e", "Rui"]

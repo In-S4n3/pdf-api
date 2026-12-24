@@ -236,6 +236,16 @@ def test_ocr_accepts_a_scan_with_an_odd_outline_label_or_field(kind):
         assert "accounts" in doc[0].get_text()
 
 
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+def test_ocr_reads_a_scan_with_a_token_that_is_not_utf8():
+    with pymupdf.open(stream=_scan(["Annual accounts approved"]), filetype="pdf") as doc:
+        xref = doc[0].get_contents()[0]
+        doc.update_stream(xref, b"\xe9 " + doc.xref_stream(xref))
+        source = doc.tobytes()
+    with pymupdf.open(stream=pdf_tools.ocr_pdf(source, "english"), filetype="pdf") as doc:
+        assert "accounts" in doc[0].get_text()
+
+
 def _scan_with_second_page(kind: str) -> bytes:
     doc = pymupdf.open(stream=_scan(["Annual accounts approved"]), filetype="pdf")
     page = doc.new_page(width=595, height=842)

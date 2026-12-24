@@ -6,7 +6,7 @@ pikepdf 10.18."""
 from _qpdf_limits import check_pdf_syntax, parse_content_stream
 from ocrmypdf import _graft
 from ocrmypdf.pdfinfo import _contentstream
-from pikepdf import ContentStreamInstruction, Pdf
+from pikepdf import ContentStreamInstruction, Operator, Pdf
 
 
 def _parse_with_render_modes(*args):
@@ -14,7 +14,7 @@ def _parse_with_render_modes(*args):
     # a 3 Tr (invisible), so that text must not count as invisible.
     return [
         ContentStreamInstruction([0], i.operator)
-        if str(i.operator) == "Tr" and not len(i.operands)
+        if i.operator == Operator("Tr") and not len(i.operands)
         else i
         for i in parse_content_stream(*args)
     ]
