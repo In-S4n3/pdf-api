@@ -84,7 +84,7 @@ def open_pdf(content: bytes, max_depth: int | None = None, **kwargs) -> pikepdf.
         except pikepdf.PdfError as exc:
             if "too deeply nested" not in str(exc):
                 raise
-            content = _with_sound_xref(content)
+            content = _with_sound_xref(content, kwargs.get("password", ""))
             pdf = pikepdf.open(io.BytesIO(content), inherit_page_attributes=False, **kwargs)
         try:
             _climb_to_the_root(pdf)
@@ -100,13 +100,13 @@ def open_pdf(content: bytes, max_depth: int | None = None, **kwargs) -> pikepdf.
         return pdf
 
 
-def _with_sound_xref(content: bytes) -> bytes:
+def _with_sound_xref(content: bytes, password: str) -> bytes:
     """The file written again by MuPDF, with /Pages moved up to the root of the tree."""
     import pymupdf  # here: OCRmyPDF loads this module too, and does not need it
 
     with pymupdf.open(stream=content, filetype="pdf") as doc:
-        if doc.needs_pass:
-            raise pikepdf.PdfError("encrypted, with a damaged xref and a deep page tree")
+        if doc.needs_pass and not doc.authenticate(password):
+            raise pikepdf.PasswordError("invalid password")
         catalog, seen = doc.pdf_catalog(), set()
         kind, node = doc.xref_get_key(catalog, "Pages")
         while kind == "xref" and node not in seen:

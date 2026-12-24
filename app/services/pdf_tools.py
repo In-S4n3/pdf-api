@@ -2636,7 +2636,8 @@ def _keep_parent_names(pdf) -> None:
     parent does not list the field, and "a.b" becomes "b", a name the caller never saw."""
     import pikepdf
 
-    top = pdf.Root.AcroForm.get("/Fields")
+    form = pdf.Root.AcroForm
+    top = form.get("/Fields") if isinstance(form, pikepdf.Dictionary) else None
     if not isinstance(top, pikepdf.Array):
         return
     for index, field in enumerate(list(top)):

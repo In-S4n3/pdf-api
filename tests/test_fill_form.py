@@ -424,3 +424,13 @@ def test_a_multiline_field_in_a_font_that_is_not_a_standard_one_is_filled():
     out = fill_form_pdf(buf.getvalue(), {"campo": "Ana e Rui"}, strict_unknown_fields=True)
     with pymupdf.open(stream=out) as doc:
         assert doc[0].get_text().split() == ["Ana", "e", "Rui"]
+
+
+def test_an_acroform_that_is_not_a_dictionary_is_no_500():
+    with pikepdf.open(io.BytesIO(_text_field_pdf())) as pdf:
+        pdf.Root.AcroForm = 5
+        buf = io.BytesIO()
+        pdf.save(buf)
+    out = fill_form_pdf(buf.getvalue(), {"campo": "Ana"}, strict_unknown_fields=False)
+    with pymupdf.open(stream=out) as doc:
+        assert doc.page_count == 1

@@ -246,6 +246,17 @@ def test_ocr_reads_a_scan_with_a_token_that_is_not_utf8():
         assert "accounts" in doc[0].get_text()
 
 
+@pytest.mark.skipif(not can_ocr("eng"), reason=_NO_OCR)
+@pytest.mark.parametrize("box", ["CropBox", "TrimBox", "ArtBox", "BleedBox"])
+def test_ocr_reads_a_scan_with_a_page_box_that_is_not_an_array(box):
+    with pikepdf.open(io.BytesIO(_scan(["Annual accounts approved"]))) as pdf:
+        pdf.pages[0].obj[f"/{box}"] = Dictionary()
+        buf = io.BytesIO()
+        pdf.save(buf)
+    with pymupdf.open(stream=pdf_tools.ocr_pdf(buf.getvalue(), "english"), filetype="pdf") as doc:
+        assert "accounts" in doc[0].get_text()
+
+
 def _scan_with_second_page(kind: str) -> bytes:
     doc = pymupdf.open(stream=_scan(["Annual accounts approved"]), filetype="pdf")
     page = doc.new_page(width=595, height=842)

@@ -803,6 +803,17 @@ def test_repair_mends_the_xref_of_a_deep_page_tree(client, damage):
     assert _pages(repaired.content) == _DEEP_PAGES
 
 
+def test_a_locked_deep_page_tree_with_a_damaged_xref_asks_for_its_password(client):
+    with pymupdf.open(stream=_deep_tree(150), filetype="pdf") as doc:
+        pdf = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="o", user_pw="u")
+    pdf = pdf[: pdf.rfind(b"startxref")] + b"startxref\n7\n%%EOF\n"
+    unlocked = _post(client, "pdf-unlock", pdf, {"password": "u"})
+    assert unlocked.status_code == 200, unlocked.content[:200]
+    assert _pages(unlocked.content) == _DEEP_PAGES
+    assert _error(_post(client, "pdf-unlock", pdf, {"password": "x"}))["code"] == "wrong_password"
+    assert _error(_post(client, "pdf-repair", pdf))["code"] == "password_protected_pdf"
+
+
 def _boxes(pdf) -> list[tuple]:
     return [(p.obj.get("/CropBox"), p.obj.get("/Rotate"), p.obj.Parent.objgen) for p in pdf.pages]
 
