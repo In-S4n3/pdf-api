@@ -250,8 +250,9 @@ def test_compress_keeps_an_image_that_is_also_a_soft_mask():
 def test_compress_keeps_an_image_that_is_also_a_print_alternate():
     doc, xref, page = _thumbnail_doc()
     screen = page.insert_image(page.rect, stream=_photo(900, 900))
-    alternates = doc.get_new_xref()
-    doc.update_object(alternates, f"[<</Image {xref} 0 R/DefaultForPrinting true>>]")
+    alternate, alternates = doc.get_new_xref(), doc.get_new_xref()
+    doc.update_object(alternate, f"<</Image {xref} 0 R/DefaultForPrinting true>>")
+    doc.update_object(alternates, f"[{alternate} 0 R]")
     doc.xref_set_key(screen, "Alternates", f"{alternates} 0 R")
 
     out = pymupdf.open(stream=compress_pdf(doc.tobytes()))
@@ -291,23 +292,42 @@ def test_compress_sees_the_size_an_image_has_inside_an_annotation():
     assert _looks_the_same(source, 1)
 
 
-@pytest.mark.parametrize("colorspace", [pymupdf.csGRAY, pymupdf.csRGB])
+def test_compress_does_not_judge_a_hidden_image_by_another_ones_thumbnail():
+    """In a layer switched off, the page lists the image and draws nothing."""
+    doc, _, page = _thumbnail_doc()
+    layer = doc.add_ocg("Plans", on=False)
+    page.insert_image(page.rect, pixmap=_bands(1000, 1000, 4, 20, 240), oc=layer)
+    source = doc.tobytes()
+    assert not pymupdf.open(stream=source)[1].get_image_info()
+
+    out = pymupdf.open(stream=compress_pdf(source))
+
+    assert out[1].get_images()[0][2] == 1000  # 120 dpi if it fills the page
+
+
+@pytest.mark.parametrize("colorspace", [pymupdf.csGRAY, pymupdf.csRGB, pymupdf.csCMYK])
 def test_compress_leaves_black_and_white_alone_at_any_bit_depth(colorspace):
     """A scan stored in 8 bits: halved, its fine strokes turn to grey."""
     doc = pymupdf.open()
     page = doc.new_page(width=600, height=600)
-    scan = pymupdf.Pixmap(colorspace, _bands(1000, 1000, 1, 0, 255))
+    scan = _bands(1000, 1000, 1, 0, 255)
+    if colorspace.n == 4:  # black ink only
+        ink = b"".join(bytes((0, 0, 0, 255 - grey)) for grey in scan.samples)
+        scan = pymupdf.Pixmap(colorspace, 1000, 1000, ink, False)
+    else:
+        scan = pymupdf.Pixmap(colorspace, scan)
     xref = page.insert_image((0, 0, 240, 240), pixmap=scan)  # 300 dpi
     doc.update_stream(xref, scan.samples, compress=False)  # so the JPEG is smaller
     for key, value in {"BitsPerComponent": "8", "DecodeParms": "null", "Decode": "null"}.items():
         doc.xref_set_key(xref, key, value)  # insert_image stores a black and white grey as 1 bit
-    assert pymupdf.Pixmap(doc, xref).samples == scan.samples
+    before = pymupdf.Pixmap(doc, xref).samples
+    assert len(set(before)) == 2
     page.insert_image((0, 240, 480, 600), stream=_photo(3200, 2400))
 
     out = pymupdf.open(stream=compress_pdf(doc.tobytes()))
 
     kept = next(img for img in out[0].get_images() if img[2] == 1000)
-    assert pymupdf.Pixmap(out, kept[0]).samples == scan.samples
+    assert pymupdf.Pixmap(out, kept[0]).samples == before
 
 
 def test_compress_leaves_a_one_bit_scan_alone_when_its_depth_is_a_reference():

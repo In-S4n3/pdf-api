@@ -1599,20 +1599,27 @@ def _drawn_images(doc) -> dict[int, tuple[float, str]]:
     A drawn image is known by its pixel size only, and it may be drawn from a
     tiling pattern or an annotation that get_images does not list. So all images
     of one size share the lowest dpi in the document, which only keeps more
-    pixels. Images that serve another image (soft masks, print alternates) are
+    pixels. A page that lists more images of a size than it draws hides one (a
+    layer switched off, a stamp for print, a glyph): as if it filled the page.
+    Images that serve another image (soft masks, print alternates) are
     never drawn themselves, so nothing says what resolution they need: left out.
     """
     lowest: dict[tuple[int, int], float] = {}
     images: dict[int, tuple] = {}
     for page in doc:
+        drawn = []
         for info in page.get_image_info():
             a, b, c, d = info["transform"][:4]
             size = info["width"], info["height"]
-            sides = math.hypot(a, b), math.hypot(c, d)
+            drawn.append((size, (math.hypot(a, b), math.hypot(c, d))))
+        listed = {img[0]: img for img in page.get_images(full=True)}
+        images.update(listed)
+        hidden = Counter(img[2:4] for img in listed.values()) - Counter(size for size, _ in drawn)
+        drawn += [(size, (page.rect.width, page.rect.height)) for size in hidden]
+        for size, sides in drawn:
             if min(sides) > 0:
                 dpi = min(px * 72 / pt for px, pt in zip(size, sides, strict=True))
                 lowest[size] = min(dpi, lowest.get(size, math.inf))
-        images.update((img[0], img) for img in page.get_images(full=True))
     serving = _images_serving_others(doc)
     return {
         xref: (lowest[img[2:4]], img[5])
@@ -1622,7 +1629,7 @@ def _drawn_images(doc) -> dict[int, tuple[float, str]]:
 
 
 def _images_serving_others(doc) -> set[int]:
-    """Images another image's dictionary points to, directly or through one array."""
+    """Images another image's dictionary points to, directly or through /Alternates."""
     images: set[int] = set()
     refs: dict[int, set[int]] = {}
     for xref in range(1, doc.xref_length()):
@@ -1633,9 +1640,23 @@ def _images_serving_others(doc) -> set[int]:
                 images.add(xref)
     serving: set[int] = set()
     for xref in images:
-        for ref in refs[xref]:
-            serving |= {ref} if ref in images else refs.get(ref, set())
+        found = refs[xref]
+        for _ in range(3):  # an array, its dictionaries, their image: each may be a reference
+            serving |= found & images
+            found = {ref for other in found - images for ref in refs.get(other, ())}
     return serving
+
+
+def _has_two_colours(pix) -> bool:
+    """Counting every pixel takes seconds on a big photo, so a few rows rule it out first."""
+    row = pix.width * pix.n
+    seen: set[bytes] = set()
+    for y in range(0, pix.height, max(1, pix.height // 16)):
+        line = bytes(pix.samples_mv[y * pix.stride : y * pix.stride + row])
+        seen |= {line[i : i + pix.n] for i in range(0, row, pix.n)}
+        if len(seen) > 2:
+            return False
+    return pix.color_count() == 2
 
 
 def _recompress_image(doc, xref: int, dpi: float, colorspace: str) -> None:
@@ -1656,8 +1677,8 @@ def _recompress_image(doc, xref: int, dpi: float, colorspace: str) -> None:
     ):
         return
     pix = pymupdf.Pixmap(doc, xref)
-    # Black and white only, whatever its bit depth: a scan or line art, which blurs to grey.
-    if pix.colorspace is None or pymupdf.Pixmap(pymupdf.csGRAY, pix).is_monochrome:
+    # Two colours, whatever the bit depth: a black and white scan or line art, which blurs.
+    if pix.colorspace is None or _has_two_colours(pix):
         return
     keep_colorspace = pix.colorspace.n in (1, 3) and colorspace in _JPEG_COLORSPACES
     if not keep_colorspace:
