@@ -29,7 +29,7 @@ from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -1593,46 +1593,145 @@ COMPRESS_DPI_TARGET = 96
 COMPRESS_JPEG_QUALITY = 75
 
 
-def _drawn_images(doc) -> dict[int, tuple[float, str]]:
-    """Each drawn image's colour space and its lowest dpi over all the pages.
+def _drawn_images(doc, every_layer) -> dict[int, tuple[float, str]]:
+    """Each drawn image's colour space and the lowest dpi it may be drawn at.
 
-    A drawn image is matched to its xref by pixel size. Images of the same size
-    on one page share the lowest dpi, which can only keep more pixels.
+    A drawn image is known by its pixel size only, and it may be drawn from a
+    tiling pattern or an annotation that get_images does not list. So all images
+    of one size share the lowest dpi in the document, which only keeps more
+    pixels. Placements are read from every_layer, the same pages with all layers
+    on: an image in view as a thumbnail may fill the page in a layer that is off.
+    Two kinds get 0 dpi, so they are left as they are: a size a page asks for
+    more often than it shows (outside the page's crop), and an image that no
+    page's content asks for (a stamp for print, a glyph). An image merely listed
+    on a page that does not use it says nothing.
+    Images that serve another image (soft masks, print alternates) are
+    never drawn themselves, so nothing says what resolution they need: left out.
     """
-    images: dict[int, tuple[float, str]] = {}
-    for page in doc:
-        drawn: dict[tuple[int, int], float] = {}
-        for info in page.get_image_info():
+    lowest: dict[tuple[int, int], float] = {}
+    images: dict[int, tuple] = {}
+    asked: set[int] = set()
+    forms: dict[int, set[bytes]] = {}
+    for page, full_page in zip(doc, every_layer, strict=True):
+        drawn: Counter = Counter()
+        for info in full_page.get_image_info():
             a, b, c, d = info["transform"][:4]
             size = info["width"], info["height"]
             sides = math.hypot(a, b), math.hypot(c, d)
+            drawn[size] += 1
             if min(sides) > 0:
                 dpi = min(px * 72 / pt for px, pt in zip(size, sides, strict=True))
-                drawn[size] = min(dpi, drawn.get(size, math.inf))
+                lowest[size] = min(dpi, lowest.get(size, math.inf))
+        used = {}
+        forms[0] = _names_drawn(page.read_contents)
         for img in page.get_images(full=True):
-            if dpi := drawn.get(img[2:4]):
-                images[img[0]] = min(dpi, images.get(img[0], (math.inf,))[0]), img[5]
-    return images
+            images[img[0]] = img
+            form = img[9]  # 0: the page itself
+            if form not in forms:
+                forms[form] = _names_drawn(partial(doc.xref_stream, form))
+            if img[7].encode() in forms[form]:
+                used[img[0]] = img[2:4]
+        asked |= used.keys()
+        hidden = Counter(used.values()) - drawn
+        lowest.update(dict.fromkeys(hidden, 0.0))
+    serving = _images_serving_others(doc)
+    return {
+        xref: (lowest[img[2:4]] if xref in asked else 0.0, img[5])
+        for xref, img in images.items()
+        if img[2:4] in lowest and xref not in serving
+    }
+
+
+def _images_in_every_layer(doc, content: bytes) -> dict[int, tuple[float, str]]:
+    """_drawn_images, as the file opens and with all layers on: the lower dpi of the two.
+
+    So an image that only a layer switched off draws is left as it is.
+    Layers are read from a second opening of the file: saving doc to copy it
+    drops its encryption key, and its own save then came out unreadable. A damaged
+    file that cannot be copied keeps every image as it is.
+    """
+    images = _drawn_images(doc, doc)
+    if doc.xref_get_key(doc.pdf_catalog(), "OCProperties")[0] == "null":
+        return images
+    layered: dict[int, tuple[float, str]] = {}
+    with (
+        suppress(Exception),
+        _open_pdf(content) as second,
+        _with_every_layer_on(second) as every_layer,
+    ):
+        layered = _drawn_images(doc, every_layer)
+    return {
+        xref: (min(dpi, layered.get(xref, (0.0, ""))[0]), space)
+        for xref, (dpi, space) in images.items()
+    }
+
+
+def _names_drawn(read_content) -> set[bytes]:
+    """The /Name of every «/Name Do» in a content stream; none when it cannot be
+    read (a damaged file), so its images are left as they are."""
+    with suppress(Exception):
+        return set(_re.findall(rb"/([^\s/<>\[\](){}%]+)\s+Do\b", read_content()))
+    return set()
+
+
+def _images_serving_others(doc) -> set[int]:
+    """Images another image's dictionary points to, directly or through /Alternates."""
+    images: set[int] = set()
+    refs: dict[int, set[int]] = {}
+    for xref in range(1, doc.xref_length()):
+        with suppress(Exception):  # a number the file never defines: common, and harmless
+            found = _re.findall(r"(\d+) \d+ R\b", doc.xref_object(xref, compressed=True))
+            refs[xref] = {int(ref) for ref in found}
+            if doc.xref_is_image(xref):
+                images.add(xref)
+    serving: set[int] = set()
+    for xref in images:
+        found = refs[xref]
+        for _ in range(3):  # an array, its dictionaries, their image: each may be a reference
+            serving |= found & images
+            found = {ref for other in found - images for ref in refs.get(other, ())}
+    return serving
+
+
+def _has_two_colours(pix) -> bool:
+    """Counting every pixel takes seconds on a big photo, so a sample rules it out first."""
+    seen = set()
+    for y in range(0, pix.height, max(1, pix.height // 16)):
+        for x in range(0, pix.width, max(1, pix.width // 256)):
+            seen.add(pix.pixel(x, y))
+            if len(seen) > 2:
+                return False
+    return pix.color_count() == 2
 
 
 def _recompress_image(doc, xref: int, dpi: float, colorspace: str) -> None:
     """Replace one image's data by a JPEG, if that is smaller."""
+
+    def value(key: str) -> str:
+        kind, text = doc.xref_get_key(xref, key)
+        return doc.xref_object(int(text.split()[0])) if kind == "xref" else text
+
     if (
-        doc.xref_get_key(xref, "ImageMask")[1] == "true"
-        or doc.xref_get_key(xref, "BitsPerComponent")[1] == "1"
+        dpi == 0  # not seen, so nobody would notice damage: a layer switched off, a print stamp
+        or value("ImageMask") == "true"
+        or value("BitsPerComponent") == "1"
         # A colour key needs exact values and an alpha inside a JPX has no place in a JPEG.
-        or doc.xref_get_key(xref, "Mask")[0] == "array"
-        or doc.xref_get_key(xref, "SMaskInData")[1] not in ("null", "0")
+        or value("Mask").startswith("[")
+        or value("SMaskInData") not in ("null", "0")
         # Colours premultiplied by a mask that must keep the image's own size.
-        or doc.xref_get_key(xref, "SMask/Matte")[0] != "null"
+        or value("SMask/Matte") != "null"
     ):
         return
     pix = pymupdf.Pixmap(doc, xref)
-    if pix.colorspace is None:
+    # Two colours, whatever the bit depth: a black and white scan or line art, which blurs.
+    if pix.colorspace is None or _has_two_colours(pix):
+        return
+    # A spot ink may overprint the page below it; an RGB picture would cover it.
+    if pix.colorspace.name.startswith(("Separation", "DeviceN")):
         return
     keep_colorspace = pix.colorspace.n in (1, 3) and colorspace in _JPEG_COLORSPACES
     if not keep_colorspace:
-        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)  # colour-managed: CMYK, Indexed, Separation…
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)  # colour-managed: CMYK, Indexed…
     if dpi > COMPRESS_DPI_THRESHOLD:
         # Stays above the target: 384 dpi goes to 192, not to 96.
         halvings = math.ceil(math.log2(dpi / COMPRESS_DPI_TARGET)) - 1
@@ -1661,9 +1760,9 @@ def compress_pdf(content: bytes) -> bytes:
 
     Every colour or grey image is re-encoded as JPEG q75 (lossy) when that is
     smaller, and those above 150 dpi are also subsampled by a power of two that
-    keeps them above 96 dpi (300→150, 400→100); 1-bit scans are left
-    alone: resampling them thinned the strokes and cedillas for a few KB. Owner
-    restrictions are kept. A result that is not smaller is refused
+    keeps them above 96 dpi (300→150, 400→100); black and white scans are left
+    alone: resampling them thinned the strokes and cedillas for a few KB.
+    Owner restrictions are kept. A result that is not smaller is refused
     (422 compress_no_gain) rather than sold.
 
     Not doc.rewrite_images: it subsamples a shared image again on every page
@@ -1672,7 +1771,7 @@ def compress_pdf(content: bytes) -> bytes:
     doc = _open_pdf(content)
     try:
         _check_image_budget(doc)
-        for xref, (dpi, colorspace) in _drawn_images(doc).items():
+        for xref, (dpi, colorspace) in _images_in_every_layer(doc, content).items():
             try:
                 _recompress_image(doc, xref, dpi, colorspace)
             except Exception:
