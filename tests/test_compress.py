@@ -216,9 +216,13 @@ def test_compress_keeps_soft_masks_and_inverted_colours(decode):
 
 
 def _bands(width: int, height: int, step: int, dark: int, light: int) -> pymupdf.Pixmap:
-    """Vertical grey bands: averaged away as soon as the image loses resolution."""
+    """Vertical grey bands: averaged away as soon as the image loses resolution.
+
+    Unless they are pure black and white, one row has a third tone: an image of
+    two colours is left alone, and would pass these tests for that reason."""
     row = bytes(dark if x // step % 2 else light for x in range(width))
-    return pymupdf.Pixmap(pymupdf.csGRAY, width, height, row * height, False)
+    last = row if (dark, light) == (0, 255) else bytes([130]) * width
+    return pymupdf.Pixmap(pymupdf.csGRAY, width, height, row * (height - 1) + last, False)
 
 
 def _thumbnail_doc():
@@ -292,17 +296,65 @@ def test_compress_sees_the_size_an_image_has_inside_an_annotation():
     assert _looks_the_same(source, 1)
 
 
-def test_compress_does_not_judge_a_hidden_image_by_another_ones_thumbnail():
-    """In a layer switched off, the page lists the image and draws nothing."""
+@pytest.mark.parametrize("crop", [None, (270, 270, 330, 330)])
+def test_compress_does_not_judge_a_hidden_image_by_another_ones_thumbnail(crop):
+    """In a layer switched off, the page lists the image and draws nothing.
+
+    Nor by the page: a crop makes the page smaller than what the layer draws."""
     doc, _, page = _thumbnail_doc()
     layer = doc.add_ocg("Plans", on=False)
     page.insert_image(page.rect, pixmap=_bands(1000, 1000, 4, 20, 240), oc=layer)
+    if crop:
+        page.set_cropbox(pymupdf.Rect(crop))
     source = doc.tobytes()
     assert not pymupdf.open(stream=source)[1].get_image_info()
 
     out = pymupdf.open(stream=compress_pdf(source))
 
-    assert out[1].get_images()[0][2] == 1000  # 120 dpi if it fills the page
+    assert out[1].get_images()[0][2] == 1000
+
+
+def test_compress_does_not_judge_an_image_no_page_asks_for():
+    """The page lists it, but a glyph draws it, which MuPDF does not report."""
+    doc, _, page = _thumbnail_doc()
+    xref = page.insert_image(page.rect, pixmap=_bands(1000, 1000, 4, 20, 240))
+    name = page.get_images()[0][7]
+    font, glyph = doc.get_new_xref(), doc.get_new_xref()
+    doc.update_object(glyph, "<<>>")
+    doc.update_stream(glyph, b"1000 0 d0 1000 0 0 1000 0 0 cm /%s Do" % name.encode())
+    images = f"/XObject<</{name} {xref} 0 R>>"
+    doc.update_object(
+        font,
+        "<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[.001 0 0 .001 0 0]"
+        f"/CharProcs<</a {glyph} 0 R>>/Encoding<</Differences[97/a]>>/FirstChar 97/LastChar 97"
+        f"/Widths[1000]/Resources<<{images}>>>>",
+    )
+    doc.xref_set_key(page.xref, "Resources", f"<<{images}/Font<</F {font} 0 R>>>>")
+    doc.update_stream(page.get_contents()[0], b"BT /F 600 Tf (a) Tj ET")
+    source = doc.tobytes()
+    assert not pymupdf.open(stream=source)[1].get_pixmap().is_unicolor  # it does draw
+    assert _looks_the_same(source, 1)
+
+
+def test_compress_still_shrinks_images_that_every_page_lists():
+    """Some programs give all pages one shared list; each page draws its own image."""
+    doc = pymupdf.open()
+    xrefs = [
+        doc.new_page(width=600, height=450).insert_image(
+            (0, 0, 600, 450), stream=_photo(width, 2400)
+        )
+        for width in (3200, 3000)
+    ]
+    shared = "<</XObject<</Im0 {} 0 R/Im1 {} 0 R>>>>".format(*xrefs)
+    for number, page in enumerate(doc):
+        doc.xref_set_key(page.xref, "Resources", shared)
+        doc.update_stream(page.get_contents()[0], b"q 600 0 0 450 0 0 cm /Im%d Do Q" % number)
+    source = doc.tobytes()
+    assert [len(page.get_image_info()) for page in pymupdf.open(stream=source)] == [1, 1]
+
+    out = pymupdf.open(stream=compress_pdf(source))
+
+    assert {img[2] for page in out for img in page.get_images()} == {1500, 1600}
 
 
 @pytest.mark.parametrize("colorspace", [pymupdf.csGRAY, pymupdf.csRGB, pymupdf.csCMYK])

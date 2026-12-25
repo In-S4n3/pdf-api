@@ -1599,33 +1599,50 @@ def _drawn_images(doc) -> dict[int, tuple[float, str]]:
     A drawn image is known by its pixel size only, and it may be drawn from a
     tiling pattern or an annotation that get_images does not list. So all images
     of one size share the lowest dpi in the document, which only keeps more
-    pixels. A page that lists more images of a size than it draws hides one (a
-    layer switched off, a stamp for print, a glyph): as if it filled the page.
+    pixels. Two kinds get 0 dpi, so they are never subsampled: a size a page asks
+    for more often than it shows (a layer switched off), and an image that no
+    page's content asks for (a stamp for print, a glyph). An image merely listed
+    on a page that does not use it says nothing.
     Images that serve another image (soft masks, print alternates) are
     never drawn themselves, so nothing says what resolution they need: left out.
     """
     lowest: dict[tuple[int, int], float] = {}
     images: dict[int, tuple] = {}
+    asked: set[int] = set()
+    forms: dict[int, set[bytes]] = {}
     for page in doc:
-        drawn = []
+        drawn: Counter = Counter()
         for info in page.get_image_info():
             a, b, c, d = info["transform"][:4]
             size = info["width"], info["height"]
-            drawn.append((size, (math.hypot(a, b), math.hypot(c, d))))
-        listed = {img[0]: img for img in page.get_images(full=True)}
-        images.update(listed)
-        hidden = Counter(img[2:4] for img in listed.values()) - Counter(size for size, _ in drawn)
-        drawn += [(size, (page.rect.width, page.rect.height)) for size in hidden]
-        for size, sides in drawn:
+            sides = math.hypot(a, b), math.hypot(c, d)
+            drawn[size] += 1
             if min(sides) > 0:
                 dpi = min(px * 72 / pt for px, pt in zip(size, sides, strict=True))
                 lowest[size] = min(dpi, lowest.get(size, math.inf))
+        used = {}
+        forms[0] = _names_drawn(page.read_contents())
+        for img in page.get_images(full=True):
+            images[img[0]] = img
+            form = img[9]  # 0: the page itself
+            if form not in forms:
+                forms[form] = _names_drawn(doc.xref_stream(form) or b"")
+            if img[7].encode() in forms[form]:
+                used[img[0]] = img[2:4]
+        asked |= used.keys()
+        hidden = Counter(used.values()) - drawn
+        lowest.update(dict.fromkeys(hidden, 0.0))
     serving = _images_serving_others(doc)
     return {
-        xref: (lowest[img[2:4]], img[5])
+        xref: (lowest[img[2:4]] if xref in asked else 0.0, img[5])
         for xref, img in images.items()
         if img[2:4] in lowest and xref not in serving
     }
+
+
+def _names_drawn(content: bytes) -> set[bytes]:
+    """The /Name of every «/Name Do» in a content stream."""
+    return set(_re.findall(rb"/([^\s/<>\[\](){}%]+)\s+Do\b", content))
 
 
 def _images_serving_others(doc) -> set[int]:
@@ -1648,14 +1665,13 @@ def _images_serving_others(doc) -> set[int]:
 
 
 def _has_two_colours(pix) -> bool:
-    """Counting every pixel takes seconds on a big photo, so a few rows rule it out first."""
-    row = pix.width * pix.n
-    seen: set[bytes] = set()
+    """Counting every pixel takes seconds on a big photo, so a sample rules it out first."""
+    seen = set()
     for y in range(0, pix.height, max(1, pix.height // 16)):
-        line = bytes(pix.samples_mv[y * pix.stride : y * pix.stride + row])
-        seen |= {line[i : i + pix.n] for i in range(0, row, pix.n)}
-        if len(seen) > 2:
-            return False
+        for x in range(0, pix.width, max(1, pix.width // 256)):
+            seen.add(pix.pixel(x, y))
+            if len(seen) > 2:
+                return False
     return pix.color_count() == 2
 
 
