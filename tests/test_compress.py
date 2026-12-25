@@ -213,3 +213,134 @@ def test_compress_keeps_soft_masks_and_inverted_colours(decode):
     for point in ((350, 100), (450, 225), (550, 400)):
         pairs = zip(_pixel(before, *point), _pixel(after, *point), strict=True)
         assert all(abs(a - b) <= 6 for a, b in pairs)
+
+
+def _bands(width: int, height: int, step: int, dark: int, light: int) -> pymupdf.Pixmap:
+    """Vertical grey bands: averaged away as soon as the image loses resolution."""
+    row = bytes(dark if x // step % 2 else light for x in range(width))
+    return pymupdf.Pixmap(pymupdf.csGRAY, width, height, row * height, False)
+
+
+def _thumbnail_doc():
+    """Page 1 draws a 1000 px image as a thumbnail (1200 dpi); page 2 is blank.
+
+    Beside it, a photo that does compress, so the file is never refused."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=600)
+    xref = page.insert_image((0, 0, 60, 60), pixmap=_bands(1000, 1000, 4, 10, 250))
+    page.insert_image((0, 150, 600, 600), stream=_photo(3200, 2400))
+    return doc, xref, doc.new_page(width=600, height=600)
+
+
+def _looks_the_same(source: bytes, page: int) -> bool:
+    before, after = (
+        pymupdf.open(stream=pdf)[page].get_pixmap(dpi=120) for pdf in (source, compress_pdf(source))
+    )
+    pairs = zip(before.samples, after.samples, strict=True)
+    return sum(abs(a - b) for a, b in pairs) / len(before.samples) < 6
+
+
+def test_compress_keeps_an_image_that_is_also_a_soft_mask():
+    doc, xref, page = _thumbnail_doc()
+    black = page.insert_image(page.rect, pixmap=_bands(1000, 1000, 500, 0, 40))
+    doc.xref_set_key(black, "SMask", f"{xref} 0 R")
+    assert _looks_the_same(doc.tobytes(), 1)
+
+
+def test_compress_keeps_an_image_that_is_also_a_print_alternate():
+    doc, xref, page = _thumbnail_doc()
+    screen = page.insert_image(page.rect, stream=_photo(900, 900))
+    alternates = doc.get_new_xref()
+    doc.update_object(alternates, f"[<</Image {xref} 0 R/DefaultForPrinting true>>]")
+    doc.xref_set_key(screen, "Alternates", f"{alternates} 0 R")
+
+    out = pymupdf.open(stream=compress_pdf(doc.tobytes()))
+
+    assert out[0].get_images()[0][2] == 1000
+
+
+def test_compress_sees_the_size_an_image_has_inside_a_tiling_pattern():
+    doc, xref, page = _thumbnail_doc()
+    pattern = doc.get_new_xref()
+    doc.update_object(
+        pattern,
+        "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 600 600]"
+        f"/XStep 600/YStep 600/Resources<</XObject<</Im {xref} 0 R>>>>>>",
+    )
+    doc.update_stream(pattern, b"q 600 0 0 600 0 0 cm /Im Do Q")
+    doc.xref_set_key(page.xref, "Resources", f"<</Pattern<</P {pattern} 0 R>>>>")
+    contents = doc.get_new_xref()
+    doc.update_object(contents, "<<>>")
+    doc.update_stream(contents, b"/Pattern cs /P scn 0 0 600 600 re f")
+    page.set_contents(contents)
+    source = doc.tobytes()
+    assert not pymupdf.open(stream=source)[1].get_pixmap().is_unicolor  # it does draw
+    assert _looks_the_same(source, 1)
+
+
+def test_compress_sees_the_size_an_image_has_inside_an_annotation():
+    doc, xref, page = _thumbnail_doc()
+    page.add_stamp_annot(page.rect, stamp=_bands(1000, 1000, 500, 0, 40).tobytes("png"))
+    form = int(doc.xref_get_key(next(page.annots()).xref, "AP/N")[1].split()[0])
+    inner = doc.xref_object(form)
+    images = [x for x in range(1, doc.xref_length()) if doc.xref_is_image(x)]
+    old = next(x for x in images if x != xref and f"{x} 0 R" in inner)
+    doc.xref_copy(xref, old)
+    doc.update_object(form, inner.replace(f"{old} 0 R", f"{xref} 0 R"), page=page)
+    source = doc.tobytes()
+    assert _looks_the_same(source, 1)
+
+
+@pytest.mark.parametrize("colorspace", [pymupdf.csGRAY, pymupdf.csRGB])
+def test_compress_leaves_black_and_white_alone_at_any_bit_depth(colorspace):
+    """A scan stored in 8 bits: halved, its fine strokes turn to grey."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=600)
+    scan = pymupdf.Pixmap(colorspace, _bands(1000, 1000, 1, 0, 255))
+    xref = page.insert_image((0, 0, 240, 240), pixmap=scan)  # 300 dpi
+    doc.update_stream(xref, scan.samples, compress=False)  # so the JPEG is smaller
+    for key, value in {"BitsPerComponent": "8", "DecodeParms": "null", "Decode": "null"}.items():
+        doc.xref_set_key(xref, key, value)  # insert_image stores a black and white grey as 1 bit
+    assert pymupdf.Pixmap(doc, xref).samples == scan.samples
+    page.insert_image((0, 240, 480, 600), stream=_photo(3200, 2400))
+
+    out = pymupdf.open(stream=compress_pdf(doc.tobytes()))
+
+    kept = next(img for img in out[0].get_images() if img[2] == 1000)
+    assert pymupdf.Pixmap(out, kept[0]).samples == scan.samples
+
+
+def test_compress_leaves_a_one_bit_scan_alone_when_its_depth_is_a_reference():
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=600)
+    page.insert_image((0, 240, 480, 600), stream=_photo(3200, 2400))
+    xref = page.insert_image((0, 0, 240, 240), pixmap=_bands(1000, 1000, 1, 0, 255))
+    doc.update_stream(xref, b"\x55" * (125 * 1000), compress=False)
+    depth = doc.get_new_xref()
+    doc.update_object(depth, "1")
+    doc.xref_set_key(xref, "BitsPerComponent", f"{depth} 0 R")
+
+    out = pymupdf.open(stream=compress_pdf(doc.tobytes()))
+
+    assert any(img[2] == 1000 and img[4] == 1 for img in out[0].get_images())
+
+
+def test_compress_accepts_a_file_with_a_gap_in_its_object_table():
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=450)
+    page.insert_image(page.rect, stream=_photo(3200, 2400))
+    gap = doc.get_new_xref()
+    doc.update_object(gap, "<</Unused true>>")
+    doc.update_object(doc.get_new_xref(), "<</Unused true>>")
+    source = doc.tobytes()
+    # Two sections instead of one: the table jumps over the number.
+    head, table = source.split(b"xref\n0 ", 1)
+    count, rest = table.split(b"\n", 1)
+    entries, trailer = rest[: 20 * int(count)], rest[20 * int(count) :]
+    before, after = entries[: 20 * gap], entries[20 * (gap + 1) :]
+    sections = b"xref\n0 %d\n%s%d %d\n%s"
+    source = head + sections % (gap, before, gap + 1, len(after) // 20, after) + trailer
+    with pytest.raises(Exception, match="cannot find object"):
+        pymupdf.open(stream=source).xref_object(gap)
+
+    assert len(compress_pdf(source)) < len(source)

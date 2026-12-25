@@ -1594,41 +1594,70 @@ COMPRESS_JPEG_QUALITY = 75
 
 
 def _drawn_images(doc) -> dict[int, tuple[float, str]]:
-    """Each drawn image's colour space and its lowest dpi over all the pages.
+    """Each drawn image's colour space and the lowest dpi it may be drawn at.
 
-    A drawn image is matched to its xref by pixel size. Images of the same size
-    on one page share the lowest dpi, which can only keep more pixels.
+    A drawn image is known by its pixel size only, and it may be drawn from a
+    tiling pattern or an annotation that get_images does not list. So all images
+    of one size share the lowest dpi in the document, which only keeps more
+    pixels. Images that serve another image (soft masks, print alternates) are
+    never drawn themselves, so nothing says what resolution they need: left out.
     """
-    images: dict[int, tuple[float, str]] = {}
+    lowest: dict[tuple[int, int], float] = {}
+    images: dict[int, tuple] = {}
     for page in doc:
-        drawn: dict[tuple[int, int], float] = {}
         for info in page.get_image_info():
             a, b, c, d = info["transform"][:4]
             size = info["width"], info["height"]
             sides = math.hypot(a, b), math.hypot(c, d)
             if min(sides) > 0:
                 dpi = min(px * 72 / pt for px, pt in zip(size, sides, strict=True))
-                drawn[size] = min(dpi, drawn.get(size, math.inf))
-        for img in page.get_images(full=True):
-            if dpi := drawn.get(img[2:4]):
-                images[img[0]] = min(dpi, images.get(img[0], (math.inf,))[0]), img[5]
-    return images
+                lowest[size] = min(dpi, lowest.get(size, math.inf))
+        images.update((img[0], img) for img in page.get_images(full=True))
+    serving = _images_serving_others(doc)
+    return {
+        xref: (lowest[img[2:4]], img[5])
+        for xref, img in images.items()
+        if img[2:4] in lowest and xref not in serving
+    }
+
+
+def _images_serving_others(doc) -> set[int]:
+    """Images another image's dictionary points to, directly or through one array."""
+    images: set[int] = set()
+    refs: dict[int, set[int]] = {}
+    for xref in range(1, doc.xref_length()):
+        with suppress(Exception):  # a number the file never defines: common, and harmless
+            found = _re.findall(r"(\d+) \d+ R\b", doc.xref_object(xref, compressed=True))
+            refs[xref] = {int(ref) for ref in found}
+            if doc.xref_is_image(xref):
+                images.add(xref)
+    serving: set[int] = set()
+    for xref in images:
+        for ref in refs[xref]:
+            serving |= {ref} if ref in images else refs.get(ref, set())
+    return serving
 
 
 def _recompress_image(doc, xref: int, dpi: float, colorspace: str) -> None:
     """Replace one image's data by a JPEG, if that is smaller."""
+
+    def value(key: str) -> str:
+        kind, text = doc.xref_get_key(xref, key)
+        return doc.xref_object(int(text.split()[0])) if kind == "xref" else text
+
     if (
-        doc.xref_get_key(xref, "ImageMask")[1] == "true"
-        or doc.xref_get_key(xref, "BitsPerComponent")[1] == "1"
+        value("ImageMask") == "true"
+        or value("BitsPerComponent") == "1"
         # A colour key needs exact values and an alpha inside a JPX has no place in a JPEG.
-        or doc.xref_get_key(xref, "Mask")[0] == "array"
-        or doc.xref_get_key(xref, "SMaskInData")[1] not in ("null", "0")
+        or value("Mask").startswith("[")
+        or value("SMaskInData") not in ("null", "0")
         # Colours premultiplied by a mask that must keep the image's own size.
-        or doc.xref_get_key(xref, "SMask/Matte")[0] != "null"
+        or value("SMask/Matte") != "null"
     ):
         return
     pix = pymupdf.Pixmap(doc, xref)
-    if pix.colorspace is None:
+    # Black and white only, whatever its bit depth: a scan or line art, which blurs to grey.
+    if pix.colorspace is None or pymupdf.Pixmap(pymupdf.csGRAY, pix).is_monochrome:
         return
     keep_colorspace = pix.colorspace.n in (1, 3) and colorspace in _JPEG_COLORSPACES
     if not keep_colorspace:
@@ -1661,9 +1690,9 @@ def compress_pdf(content: bytes) -> bytes:
 
     Every colour or grey image is re-encoded as JPEG q75 (lossy) when that is
     smaller, and those above 150 dpi are also subsampled by a power of two that
-    keeps them above 96 dpi (300→150, 400→100); 1-bit scans are left
-    alone: resampling them thinned the strokes and cedillas for a few KB. Owner
-    restrictions are kept. A result that is not smaller is refused
+    keeps them above 96 dpi (300→150, 400→100); black and white scans are left
+    alone: resampling them thinned the strokes and cedillas for a few KB.
+    Owner restrictions are kept. A result that is not smaller is refused
     (422 compress_no_gain) rather than sold.
 
     Not doc.rewrite_images: it subsamples a shared image again on every page
