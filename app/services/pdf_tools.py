@@ -45,7 +45,7 @@ from app.services._office_sandbox import PASSED_ON
 logger = logging.getLogger(__name__)
 
 # Colour-managed conversions. Without ICC, MuPDF converts CMYK with the naive
-# formula and a converted photo comes out visibly off (see _images_to_rgb).
+# formula and a converted photo comes out visibly off (see _recompress_image).
 # Set once at import and never toggled: MuPDF's context is process-global.
 pymupdf.TOOLS.set_icc(True)
 
@@ -1586,55 +1586,97 @@ def _sniff_convert_type(content: bytes) -> str | None:
     return None
 
 
-_RGB_LIKE = ("DeviceRGB", "DeviceGray", "CalRGB", "CalGray")
+# Colour spaces whose samples go into a JPEG as they are (1 or 3 components).
+_JPEG_COLORSPACES = ("DeviceRGB", "DeviceGray", "CalRGB", "CalGray", "ICCBased")
+COMPRESS_DPI_THRESHOLD = 150
+COMPRESS_DPI_TARGET = 96
+COMPRESS_JPEG_QUALITY = 75
 
 
-def _images_to_rgb(doc) -> None:
-    """Hand rewrite_images only gray and RGB images.
+def _drawn_images(doc) -> dict[int, tuple[float, str]]:
+    """Each drawn image's colour space and its lowest dpi over all the pages.
 
-    MuPDF's lossy rewrite garbles ICC-based CMYK images — the normal encoding
-    of print-ready PDFs — into grey stripes and a black band, with a 200.
-    Converted to RGB first (colour-managed, soft mask kept) they are ordinary
-    images it handles: rendered, the result matches the original to within
-    1/255 on average.
+    A drawn image is matched to its xref by pixel size. Images of the same size
+    on one page share the lowest dpi, which can only keep more pixels.
     """
-    done: set[int] = set()
+    images: dict[int, tuple[float, str]] = {}
     for page in doc:
+        drawn: dict[tuple[int, int], float] = {}
+        for info in page.get_image_info():
+            a, b, c, d = info["transform"][:4]
+            size = info["width"], info["height"]
+            sides = math.hypot(a, b), math.hypot(c, d)
+            if min(sides) > 0:
+                dpi = min(px * 72 / pt for px, pt in zip(size, sides, strict=True))
+                drawn[size] = min(dpi, drawn.get(size, math.inf))
         for img in page.get_images(full=True):
-            xref, smask, cs_name = img[0], img[1], img[5]
-            if xref in done or cs_name in _RGB_LIKE:
-                continue
-            done.add(xref)
-            try:
-                base = pymupdf.Pixmap(doc, xref)
-                if base.colorspace is None or (
-                    base.colorspace.n in (1, 3) and cs_name not in ("DeviceN", "Separation")
-                ):
-                    continue
-                rgb = pymupdf.Pixmap(pymupdf.csRGB, base)
-                if smask:
-                    rgb = pymupdf.Pixmap(rgb, pymupdf.Pixmap(doc, smask))
-                page.replace_image(xref, pixmap=rgb)
-            except Exception:
-                logger.warning("compress: could not convert image xref %s to RGB", xref)
+            if dpi := drawn.get(img[2:4]):
+                images[img[0]] = min(dpi, images.get(img[0], (math.inf,))[0]), img[5]
+    return images
+
+
+def _recompress_image(doc, xref: int, dpi: float, colorspace: str) -> None:
+    """Replace one image's data by a JPEG, if that is smaller."""
+    if (
+        doc.xref_get_key(xref, "ImageMask")[1] == "true"
+        or doc.xref_get_key(xref, "BitsPerComponent")[1] == "1"
+        # A colour key needs exact values and an alpha inside a JPX has no place in a JPEG.
+        or doc.xref_get_key(xref, "Mask")[0] == "array"
+        or doc.xref_get_key(xref, "SMaskInData")[1] not in ("null", "0")
+        # Colours premultiplied by a mask that must keep the image's own size.
+        or doc.xref_get_key(xref, "SMask/Matte")[0] != "null"
+    ):
+        return
+    pix = pymupdf.Pixmap(doc, xref)
+    if pix.colorspace is None:
+        return
+    keep_colorspace = pix.colorspace.n in (1, 3) and colorspace in _JPEG_COLORSPACES
+    if not keep_colorspace:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)  # colour-managed: CMYK, Indexed, Separation…
+    if dpi > COMPRESS_DPI_THRESHOLD:
+        # Stays above the target: 384 dpi goes to 192, not to 96.
+        halvings = math.ceil(math.log2(dpi / COMPRESS_DPI_TARGET)) - 1
+        if halvings:
+            pix.shrink(halvings)
+    jpeg = pix.tobytes("jpeg", jpg_quality=COMPRESS_JPEG_QUALITY)
+    if len(jpeg) >= len(doc.xref_stream_raw(xref)):
+        return
+    doc.update_stream(xref, jpeg, compress=False)
+    keys = {
+        "Filter": "/DCTDecode",
+        "DecodeParms": "null",
+        "Decode": "null",
+        "BitsPerComponent": "8",
+        "Width": str(pix.width),
+        "Height": str(pix.height),
+    }
+    if not keep_colorspace:
+        keys["ColorSpace"] = "/DeviceRGB"
+    for key, value in keys.items():
+        doc.xref_set_key(xref, key, value)
 
 
 def compress_pdf(content: bytes) -> bytes:
     """Compress a PDF using PyMuPDF.
 
-    Every colour or grey image is re-encoded as JPEG q75 (lossy), and those
-    above 150 dpi are also subsampled by a power of two that keeps them at
-    96 dpi or more (300→150, 400→100; MuPDF never lands on 96 itself); 1-bit
-    scans are left alone. Owner restrictions are kept. A result that is not
-    smaller is refused (422 compress_no_gain) rather than sold.
+    Every colour or grey image is re-encoded as JPEG q75 (lossy) when that is
+    smaller, and those above 150 dpi are also subsampled by a power of two that
+    keeps them above 96 dpi (300→150, 400→100); 1-bit scans are left
+    alone: resampling them thinned the strokes and cedillas for a few KB. Owner
+    restrictions are kept. A result that is not smaller is refused
+    (422 compress_no_gain) rather than sold.
+
+    Not doc.rewrite_images: it subsamples a shared image again on every page
+    (a logo ended 13 px wide) and drops gradients used as fill patterns.
     """
     doc = _open_pdf(content)
     try:
         _check_image_budget(doc)
-        _images_to_rgb(doc)
-        # bitonal=False: resampling a CCITT/JBIG2 scan to 150 ppi thinned the
-        # strokes and cedillas for a few KB.
-        doc.rewrite_images(dpi_threshold=150, dpi_target=96, quality=75, bitonal=False)
+        for xref, (dpi, colorspace) in _drawn_images(doc).items():
+            try:
+                _recompress_image(doc, xref, dpi, colorspace)
+            except Exception:
+                logger.warning("compress: image xref %s left as it was", xref)
         result = doc.tobytes(
             garbage=4,
             deflate=True,
