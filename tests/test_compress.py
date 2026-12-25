@@ -474,12 +474,23 @@ def test_compress_keeps_every_resolution_when_the_layers_cannot_be_read(monkeypa
     assert {img[2] for img in out[0].get_images()} == {1000, 3200}
 
 
-def test_compress_never_subsamples_an_image_that_only_a_layer_switched_off_draws():
-    """Nobody sees it after compressing, so nobody would notice fine hatching turned to grey."""
+def test_compress_leaves_alone_an_image_that_only_a_layer_switched_off_draws():
+    """Nobody sees it after compressing: fine hatching turned to grey, and a black
+    ink meant to overprint became an opaque RGB picture."""
     doc, _, page = _thumbnail_doc()
     hatching = _bands(1000, 1000, 2, 20, 240)
-    page.insert_image((0, 0, 120, 120), pixmap=hatching, oc=doc.add_ocg("Plans", on=False))
+    layer = doc.add_ocg("Plans", on=False)
+    xref = page.insert_image((0, 0, 120, 120), pixmap=hatching, oc=layer)
+    doc.xref_set_key(
+        xref,
+        "ColorSpace",
+        "[/Separation/Black/DeviceCMYK<</FunctionType 2/Domain[0 1]/C0[0 0 0 0]/C1[0 0 0 1]/N 1>>]",
+    )
+    doc.update_stream(xref, hatching.samples, compress=False)  # so a JPEG would be smaller
 
     out = pymupdf.open(stream=compress_pdf(doc.tobytes()))
 
-    assert out[1].get_images()[0][2] == 1000
+    kept = out[1].get_images()[0]
+    assert kept[2:4] == (1000, 1000)
+    assert kept[5] == "Separation"
+    assert out.xref_stream(kept[0]) == hatching.samples

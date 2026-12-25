@@ -1601,7 +1601,7 @@ def _drawn_images(doc, every_layer) -> dict[int, tuple[float, str]]:
     of one size share the lowest dpi in the document, which only keeps more
     pixels. Placements are read from every_layer, the same pages with all layers
     on: an image in view as a thumbnail may fill the page in a layer that is off.
-    Two kinds get 0 dpi, so they are never subsampled: a size a page asks for
+    Two kinds get 0 dpi, so they are left as they are: a size a page asks for
     more often than it shows (outside the page's crop), and an image that no
     page's content asks for (a stamp for print, a glyph). An image merely listed
     on a page that does not use it says nothing.
@@ -1645,10 +1645,10 @@ def _drawn_images(doc, every_layer) -> dict[int, tuple[float, str]]:
 def _images_in_every_layer(doc, content: bytes) -> dict[int, tuple[float, str]]:
     """_drawn_images, as the file opens and with all layers on: the lower dpi of the two.
 
-    So an image that only a layer switched off draws is never subsampled.
+    So an image that only a layer switched off draws is left as it is.
     Layers are read from a second opening of the file: saving doc to copy it
     drops its encryption key, and its own save then came out unreadable. A damaged
-    file that cannot be copied keeps the resolution of every image.
+    file that cannot be copied keeps every image as it is.
     """
     images = _drawn_images(doc, doc)
     if doc.xref_get_key(doc.pdf_catalog(), "OCProperties")[0] == "null":
@@ -1668,7 +1668,7 @@ def _images_in_every_layer(doc, content: bytes) -> dict[int, tuple[float, str]]:
 
 def _names_drawn(read_content) -> set[bytes]:
     """The /Name of every «/Name Do» in a content stream; none when it cannot be
-    read (a damaged file), so its images keep their resolution."""
+    read (a damaged file), so its images are left as they are."""
     with suppress(Exception):
         return set(_re.findall(rb"/([^\s/<>\[\](){}%]+)\s+Do\b", read_content()))
     return set()
@@ -1712,7 +1712,8 @@ def _recompress_image(doc, xref: int, dpi: float, colorspace: str) -> None:
         return doc.xref_object(int(text.split()[0])) if kind == "xref" else text
 
     if (
-        value("ImageMask") == "true"
+        dpi == 0  # not seen, so nobody would notice damage: a layer switched off, a print stamp
+        or value("ImageMask") == "true"
         or value("BitsPerComponent") == "1"
         # A colour key needs exact values and an alpha inside a JPX has no place in a JPEG.
         or value("Mask").startswith("[")
