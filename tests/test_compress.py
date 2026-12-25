@@ -6,6 +6,7 @@ from pathlib import Path
 import pymupdf
 import pytest
 
+from app.services import pdf_tools
 from app.services.pdf_tools import compress_pdf
 
 ENCRYPTED_PDF = Path(__file__).parent / "fixtures" / "encrypted.pdf"
@@ -434,3 +435,40 @@ def test_compress_accepts_a_file_with_a_gap_in_its_object_table():
         pymupdf.open(stream=source).xref_object(gap)
 
     assert len(compress_pdf(source)) < len(source)
+
+
+def test_compress_keeps_the_pages_and_restrictions_of_a_layered_file():
+    """Reading the layers dropped the file's key before the last save: 200, no page readable."""
+    doc, _, page = _thumbnail_doc()
+    page.insert_text((50, 100), "Planta", oc=doc.add_ocg("Plans", on=False))
+    source = doc.tobytes(
+        encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="dono", permissions=pymupdf.PDF_PERM_PRINT
+    )
+
+    out = pymupdf.open(stream=compress_pdf(source))
+
+    assert out.page_count == 2
+    assert out[0].get_image_info()
+    assert out.metadata["encryption"] == "Standard V5 R6 256-bit AES"
+    assert out.permissions == pymupdf.open(stream=source).permissions
+
+
+def test_compress_accepts_a_page_whose_content_is_missing():
+    doc, _, page = _thumbnail_doc()
+    doc.xref_set_key(page.xref, "Contents", f"{doc.xref_length() + 50} 0 R")
+    source = doc.tobytes()
+    with pytest.raises(Exception, match="not a stream"):
+        pymupdf.open(stream=source)[1].read_contents()
+
+    assert pymupdf.open(stream=compress_pdf(source)).page_count == 2
+
+
+def test_compress_keeps_every_resolution_when_the_layers_cannot_be_read(monkeypatch):
+    """A damaged file may open and save, yet not survive the copy that shows its layers."""
+    doc, _, page = _thumbnail_doc()
+    page.insert_text((50, 100), "Planta", oc=doc.add_ocg("Plans", on=False))
+    monkeypatch.setattr(pdf_tools, "_with_every_layer_on", lambda _doc: 1 / 0)
+
+    out = pymupdf.open(stream=compress_pdf(doc.tobytes()))
+
+    assert {img[2] for img in out[0].get_images()} == {1000, 3200}

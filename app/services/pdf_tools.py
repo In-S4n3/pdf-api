@@ -29,7 +29,7 @@ from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -1623,12 +1623,12 @@ def _drawn_images(doc, every_layer) -> dict[int, tuple[float, str]]:
                 dpi = min(px * 72 / pt for px, pt in zip(size, sides, strict=True))
                 lowest[size] = min(dpi, lowest.get(size, math.inf))
         used = {}
-        forms[0] = _names_drawn(page.read_contents())
+        forms[0] = _names_drawn(page.read_contents)
         for img in page.get_images(full=True):
             images[img[0]] = img
             form = img[9]  # 0: the page itself
             if form not in forms:
-                forms[form] = _names_drawn(doc.xref_stream(form) or b"")
+                forms[form] = _names_drawn(partial(doc.xref_stream, form))
             if img[7].encode() in forms[form]:
                 used[img[0]] = img[2:4]
         asked |= used.keys()
@@ -1642,9 +1642,28 @@ def _drawn_images(doc, every_layer) -> dict[int, tuple[float, str]]:
     }
 
 
-def _names_drawn(content: bytes) -> set[bytes]:
-    """The /Name of every «/Name Do» in a content stream."""
-    return set(_re.findall(rb"/([^\s/<>\[\](){}%]+)\s+Do\b", content))
+def _images_in_every_layer(doc, content: bytes) -> dict[int, tuple[float, str]]:
+    """_drawn_images, seen with all layers on.
+
+    Layers are read from a second opening of the file: saving doc to copy it
+    drops its encryption key, and its own save then came out unreadable. A damaged
+    file that cannot be copied keeps the resolution of every image.
+    """
+    if doc.xref_get_key(doc.pdf_catalog(), "OCProperties")[0] == "null":
+        return _drawn_images(doc, doc)
+    try:
+        with _open_pdf(content) as second, _with_every_layer_on(second) as every_layer:
+            return _drawn_images(doc, every_layer)
+    except Exception:
+        return {xref: (0.0, space) for xref, (_, space) in _drawn_images(doc, doc).items()}
+
+
+def _names_drawn(read_content) -> set[bytes]:
+    """The /Name of every «/Name Do» in a content stream; none when it cannot be
+    read (a damaged file), so its images keep their resolution."""
+    with suppress(Exception):
+        return set(_re.findall(rb"/([^\s/<>\[\](){}%]+)\s+Do\b", read_content()))
+    return set()
 
 
 def _images_serving_others(doc) -> set[int]:
@@ -1740,13 +1759,7 @@ def compress_pdf(content: bytes) -> bytes:
     doc = _open_pdf(content)
     try:
         _check_image_budget(doc)
-        every_layer = _with_every_layer_on(doc)
-        try:
-            images = _drawn_images(doc, every_layer)
-        finally:
-            if every_layer is not doc:
-                every_layer.close()
-        for xref, (dpi, colorspace) in images.items():
+        for xref, (dpi, colorspace) in _images_in_every_layer(doc, content).items():
             try:
                 _recompress_image(doc, xref, dpi, colorspace)
             except Exception:
