@@ -1726,9 +1726,12 @@ def _recompress_image(doc, xref: int, dpi: float, colorspace: str) -> None:
     # Two colours, whatever the bit depth: a black and white scan or line art, which blurs.
     if pix.colorspace is None or _has_two_colours(pix):
         return
+    # A spot ink may overprint the page below it; an RGB picture would cover it.
+    if pix.colorspace.name.startswith(("Separation", "DeviceN")):
+        return
     keep_colorspace = pix.colorspace.n in (1, 3) and colorspace in _JPEG_COLORSPACES
     if not keep_colorspace:
-        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)  # colour-managed: CMYK, Indexed, Separation…
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)  # colour-managed: CMYK, Indexed…
     if dpi > COMPRESS_DPI_THRESHOLD:
         # Stays above the target: 384 dpi goes to 192, not to 96.
         halvings = math.ceil(math.log2(dpi / COMPRESS_DPI_TARGET)) - 1

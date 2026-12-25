@@ -494,3 +494,27 @@ def test_compress_leaves_alone_an_image_that_only_a_layer_switched_off_draws():
     assert kept[2:4] == (1000, 1000)
     assert kept[5] == "Separation"
     assert out.xref_stream(kept[0]) == hatching.samples
+
+
+_TO_CMYK = "/DeviceCMYK<</FunctionType 2/Domain[0 1]/C0[0 0 0 0]/C1[0 0 0 1]/N 1>>]"
+
+
+@pytest.mark.parametrize(
+    "ink",
+    [
+        "[/Separation/Preto" + _TO_CMYK,
+        "[/DeviceN[/Preto]" + _TO_CMYK,
+        f"[/Indexed[/Separation/Preto{_TO_CMYK} 255<{bytes(range(256)).hex()}>]",
+    ],
+)
+def test_compress_leaves_images_in_a_spot_ink_alone(ink):
+    """Overprinted in a print file, the ink lets the page show through; an RGB picture does not."""
+    doc, _, page = _thumbnail_doc()
+    samples = _bands(1000, 1000, 4, 20, 240).samples
+    xref = page.insert_image(page.rect, pixmap=_bands(1000, 1000, 4, 20, 240))
+    doc.xref_set_key(xref, "ColorSpace", ink)
+    doc.update_stream(xref, samples, compress=False)  # so a JPEG would be smaller
+
+    out = pymupdf.open(stream=compress_pdf(doc.tobytes()))
+
+    assert out.xref_stream(out[1].get_images()[0][0]) == samples
