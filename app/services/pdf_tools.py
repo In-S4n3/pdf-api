@@ -1643,19 +1643,27 @@ def _drawn_images(doc, every_layer) -> dict[int, tuple[float, str]]:
 
 
 def _images_in_every_layer(doc, content: bytes) -> dict[int, tuple[float, str]]:
-    """_drawn_images, seen with all layers on.
+    """_drawn_images, as the file opens and with all layers on: the lower dpi of the two.
 
+    So an image that only a layer switched off draws is never subsampled.
     Layers are read from a second opening of the file: saving doc to copy it
     drops its encryption key, and its own save then came out unreadable. A damaged
     file that cannot be copied keeps the resolution of every image.
     """
+    images = _drawn_images(doc, doc)
     if doc.xref_get_key(doc.pdf_catalog(), "OCProperties")[0] == "null":
-        return _drawn_images(doc, doc)
-    try:
-        with _open_pdf(content) as second, _with_every_layer_on(second) as every_layer:
-            return _drawn_images(doc, every_layer)
-    except Exception:
-        return {xref: (0.0, space) for xref, (_, space) in _drawn_images(doc, doc).items()}
+        return images
+    layered: dict[int, tuple[float, str]] = {}
+    with (
+        suppress(Exception),
+        _open_pdf(content) as second,
+        _with_every_layer_on(second) as every_layer,
+    ):
+        layered = _drawn_images(doc, every_layer)
+    return {
+        xref: (min(dpi, layered.get(xref, (0.0, ""))[0]), space)
+        for xref, (dpi, space) in images.items()
+    }
 
 
 def _names_drawn(read_content) -> set[bytes]:

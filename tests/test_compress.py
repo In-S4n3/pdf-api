@@ -472,3 +472,14 @@ def test_compress_keeps_every_resolution_when_the_layers_cannot_be_read(monkeypa
     out = pymupdf.open(stream=compress_pdf(doc.tobytes()))
 
     assert {img[2] for img in out[0].get_images()} == {1000, 3200}
+
+
+def test_compress_never_subsamples_an_image_that_only_a_layer_switched_off_draws():
+    """Nobody sees it after compressing, so nobody would notice fine hatching turned to grey."""
+    doc, _, page = _thumbnail_doc()
+    hatching = _bands(1000, 1000, 2, 20, 240)
+    page.insert_image((0, 0, 120, 120), pixmap=hatching, oc=doc.add_ocg("Plans", on=False))
+
+    out = pymupdf.open(stream=compress_pdf(doc.tobytes()))
+
+    assert out[1].get_images()[0][2] == 1000
