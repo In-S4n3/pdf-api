@@ -314,6 +314,24 @@ def test_compress_does_not_judge_a_hidden_image_by_another_ones_thumbnail(crop):
     assert out[1].get_images()[0][2] == 1000
 
 
+def test_compress_sees_the_size_an_image_has_in_a_layer_switched_off():
+    """The same image twice on one page: a thumbnail in view, and full page in
+    a layer that is off. Any reader can switch it on."""
+    doc, _, page = _thumbnail_doc()
+    art = pymupdf.open()
+    sheet = art.new_page(width=600, height=600)
+    sheet.insert_image(sheet.rect, pixmap=_bands(1000, 1000, 4, 20, 240))
+    page.show_pdf_page(pymupdf.Rect(0, 0, 60, 60), art)
+    page.show_pdf_page(page.rect, art, oc=doc.add_ocg("Plans", on=False))
+    source = doc.tobytes()
+    before = pymupdf.open(stream=source)[1]
+    assert len(before.get_images()) == len(before.get_image_info()) == 1  # shared, one in view
+
+    out = pymupdf.open(stream=compress_pdf(source))
+
+    assert out[1].get_images()[0][2] == 1000
+
+
 def test_compress_does_not_judge_an_image_no_page_asks_for():
     """The page lists it, but a glyph draws it, which MuPDF does not report."""
     doc, _, page = _thumbnail_doc()

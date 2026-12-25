@@ -1593,14 +1593,16 @@ COMPRESS_DPI_TARGET = 96
 COMPRESS_JPEG_QUALITY = 75
 
 
-def _drawn_images(doc) -> dict[int, tuple[float, str]]:
+def _drawn_images(doc, every_layer) -> dict[int, tuple[float, str]]:
     """Each drawn image's colour space and the lowest dpi it may be drawn at.
 
     A drawn image is known by its pixel size only, and it may be drawn from a
     tiling pattern or an annotation that get_images does not list. So all images
     of one size share the lowest dpi in the document, which only keeps more
-    pixels. Two kinds get 0 dpi, so they are never subsampled: a size a page asks
-    for more often than it shows (a layer switched off), and an image that no
+    pixels. Placements are read from every_layer, the same pages with all layers
+    on: an image in view as a thumbnail may fill the page in a layer that is off.
+    Two kinds get 0 dpi, so they are never subsampled: a size a page asks for
+    more often than it shows (outside the page's crop), and an image that no
     page's content asks for (a stamp for print, a glyph). An image merely listed
     on a page that does not use it says nothing.
     Images that serve another image (soft masks, print alternates) are
@@ -1610,9 +1612,9 @@ def _drawn_images(doc) -> dict[int, tuple[float, str]]:
     images: dict[int, tuple] = {}
     asked: set[int] = set()
     forms: dict[int, set[bytes]] = {}
-    for page in doc:
+    for page, full_page in zip(doc, every_layer, strict=True):
         drawn: Counter = Counter()
-        for info in page.get_image_info():
+        for info in full_page.get_image_info():
             a, b, c, d = info["transform"][:4]
             size = info["width"], info["height"]
             sides = math.hypot(a, b), math.hypot(c, d)
@@ -1738,7 +1740,13 @@ def compress_pdf(content: bytes) -> bytes:
     doc = _open_pdf(content)
     try:
         _check_image_budget(doc)
-        for xref, (dpi, colorspace) in _drawn_images(doc).items():
+        every_layer = _with_every_layer_on(doc)
+        try:
+            images = _drawn_images(doc, every_layer)
+        finally:
+            if every_layer is not doc:
+                every_layer.close()
+        for xref, (dpi, colorspace) in images.items():
             try:
                 _recompress_image(doc, xref, dpi, colorspace)
             except Exception:
